@@ -1,5 +1,5 @@
 name: hq-pack-wrapped
-version: 1.0.0
+version: 1.0.1
 publisher: '@indigoai-us'
 access: public
 description: 'HQ Wrapped: a funny story-mode deck of your year with Claude, Codex, Cursor, Grok and HQ, built from your own session history on this Mac. Every deck is scanned for secrets and personal details before it deploys, and only members of your company can open it.'

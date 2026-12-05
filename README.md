@@ -1,9 +1,21 @@
+<p align="center">
+  <img src="./cover.jpg" alt="HQ Wrapped" />
+</p>
+
 # HQ Wrapped
 
 A funny, story-mode deck of your year with Claude, Codex, Cursor, Grok and HQ,
 built from your own session history on this Mac.
 
 ## Install
+
+From the HQ marketplace:
+
+```sh
+hq install wrapped
+```
+
+Or straight from GitHub:
 
 ```sh
 hq install https://github.com/indigoai-us/hq-pack-wrapped
