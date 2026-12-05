@@ -1,0 +1,31 @@
+name: hq-pack-wrapped
+version: 1.0.0
+publisher: '@indigoai-us'
+access: public
+description: 'HQ Wrapped: a funny story-mode deck of your year with Claude, Codex, Cursor, Grok and HQ, built from your own session history on this Mac. Every deck is scanned for secrets and personal details before it deploys, and only members of your company can open it.'
+requires:
+  hqCore: '>=12.0.0'
+type: skill
+capabilities:
+  - fs
+  - scripts
+contributes:
+  skills:
+    - hq-wrapped
+  workers: []
+  scripts: []
+  knowledge: []
+  commands: []
+  hooks: []
+  policies: []
+initialization:
+  entrypoint: hq-wrapped
+  prompt: Ask Claude to make your HQ Wrapped.
+license: MIT
+repository: https://github.com/indigoai-us/hq-pack-wrapped
+keywords:
+  - hq
+  - hq-pack
+  - wrapped
+  - year-in-review
+  - claude-code
