@@ -202,7 +202,7 @@ SECRET_RULES = [
         r"[\"']?([^\s\"',;<>]+)"), _assigned, r"\1[REDACTED]"),
     ("password-prose", re.compile(
         r"(?i)\b((?:password|passwd|passcode|passphrase|pwd|pw)(?:\s+for(?:\s+[\w'-]+){1,3}?)?"
-        r"(?:'s\b|\s+(?:is|was)\b|\s*[:=]))(?=([^<>]*))"),
+        r"(?:'s\b|\s+(?:is|was)\b|\s*[:=]))(?=([^<>\n]*(?:\r?\n[^<>\n]*)?))"),
      _password_span, SPAN),
     ("mysql-password", re.compile(
         r"((?i:\b(?:mysql|mariadb|mysqldump|mysqladmin|mysqlsh)\b)[^\n|;&]*?\s-p)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
