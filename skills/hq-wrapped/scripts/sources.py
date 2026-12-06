@@ -85,26 +85,58 @@ def _ipv4(m):
     return not re.search(r"(?:\bv|\bver|\bversion|\brelease|\bbuild|\bbuild no\.?)\s*[:#]?\s*$", before)
 
 
-# Words that describe a password rather than being one ("the password is wrong",
-# "password was reset", "my password is required"). Any other word after
-# "password is" is treated as the password and redacted, ordinary words included.
+# After "password is / was / :" (or "pw is", "password for <a few words> is"):
+#   PASSWORD_LEADS  are skipped (up to 4 tokens): "set to", "now", "just", "the word", ":" ...
+#   "set", "changed", "updated", "reset" are skipped only when "to" follows them.
+#   PROSE_AFTER_PASSWORD words describe the password ("wrong", "required", "too short"):
+#   reading stops there and nothing is redacted.
+# The first other token is the password and is redacted, ordinary words included.
+# If the line ends first, nothing is redacted.
+PASSWORD_LEADS = frozenset("""
+to now just the word a an new actually currently literally simply still is was = : - becomes become
+""".split())
+PASSWORD_LEADS_BEFORE_TO = frozenset("set changed updated reset rotated switched".split())
 PROSE_AFTER_PASSWORD = frozenset("""
 wrong reset expired required invalid incorrect missing changed set saved stored needed
-the a an not too still being now here below above in on for at to with from by of as and or but so
+not too being here below above in on for at with from by of as and or but so
 case-sensitive correct right ok okay fine same different weak strong short long empty blank
 locked unlocked updated rotated encrypted hashed hidden shown visible broken working valid known
-unknown forgotten lost gone there my your our their his her its this that it just only never always
-already actually probably really very what which where also optional mandatory managed handled
+unknown forgotten lost gone there my your our their his her its this that it only never always
+already probably really very what which where also optional mandatory managed handled one
 generated sent shared done good bad used reused rejected accepted protected masked removed deleted
 """.split())
+_TOKEN = re.compile(r"\S+")
 
 
-def _value_like(m):
-    """The word after "password is" is a value unless it is a prose word from PROSE_AFTER_PASSWORD."""
-    v = m.group(2).rstrip(".!?:),;")  # sentence punctuation is not part of the value
-    if not v:
-        return False
-    return v.lower() not in PROSE_AFTER_PASSWORD
+def _password_value(m):
+    """The text after a "password is" lead with the password token redacted, or None when the
+    words that follow only describe the password (or the line ends first)."""
+    rest = m.group(2)
+    toks = list(_TOKEN.finditer(rest))
+    skipped = 0
+    for i, t in enumerate(toks):
+        core = t.group(0).strip("\"'`.,;:!?()[]{}")
+        low = core.lower()
+        if t.group(0) == "[REDACTED]" or low == "redacted":
+            return None  # already redacted
+        if not core or low in PASSWORD_LEADS:
+            skip = True
+        elif low in PASSWORD_LEADS_BEFORE_TO:
+            nxt = toks[i + 1].group(0).strip("\"'`.,;:!?").lower() if i + 1 < len(toks) else ""
+            if nxt not in ("to", ":", "=", ""):
+                return None  # "password was reset yesterday"
+            skip = bool(nxt)
+            if not skip:
+                return None
+        elif low in PROSE_AFTER_PASSWORD:
+            return None
+        else:
+            start = t.start() + t.group(0).index(core)
+            return rest[:start] + "[REDACTED]" + rest[start + len(core):]
+        skipped += 1
+        if skipped > 4:
+            return None
+    return None
 
 
 def _assigned(m):
@@ -160,8 +192,9 @@ SECRET_RULES = [
         r"(?i)(?<![A-Za-z0-9_.-])(" + _KEYWORD + r"(?:[_.-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|=>)\s*)"
         r"[\"']?([^\s\"',;<>]+)"), _assigned, r"\1[REDACTED]"),
     ("password-prose", re.compile(
-        r"(?i)\b((?:password|passwd|passcode|passphrase|pwd|pw)(?:'s\s+|\s+(?:is|was|=|:)\s*(?:is\s+)?)\s*)[\"']?([^\s\"',;<>]+)"),
-     _value_like, r"\1[REDACTED]"),
+        r"(?i)\b((?:password|passwd|passcode|passphrase|pwd|pw)(?:\s+for(?:\s+[\w'-]+){1,3}?)?"
+        r"(?:'s\b|\s+(?:is|was)\b|\s*[:=]))([^\n<>]*)"),
+     lambda m: _password_value(m) is not None, lambda m: m.group(1) + _password_value(m)),
     ("mysql-password", re.compile(
         r"((?i:\b(?:mysql|mariadb|mysqldump|mysqladmin|mysqlsh)\b)[^\n|;&]*?\s-p)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("cli-password", re.compile(r"((?i:\bredis-cli\b)[^\n|;&]*?\s-a\s+)[\"']?([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
@@ -200,7 +233,7 @@ def redact(text):
         if check is None:
             text = rx.sub(repl, text)
         else:
-            text = rx.sub(lambda m: (m.expand(repl) if check(m) else m.group(0)), text)
+            text = rx.sub(lambda m: ((repl(m) if callable(repl) else m.expand(repl)) if check(m) else m.group(0)), text)
     return text
 
 

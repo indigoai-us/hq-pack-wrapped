@@ -1131,6 +1131,47 @@ class WordPasswords(Base):
         self.assertNotIn("sunshine", r.stdout + r.stderr)
 
 
+PW_WORD = j("pass", "word")
+# (text, value that must not survive). Lead-in words before the value are read past.
+LEAD_IN_PASSWORDS = [
+    (f"my {PW_WORD} is set to bluebird", "bluebird"),
+    (f"{PW_WORD} is now sunshine", "sunshine"),
+    (f"{PW_WORD} is still dragon", "dragon"),
+    (f"{PW_WORD} was changed to letmein", "letmein"),
+    (f"the {PW_WORD} is just qwerty", "qwerty"),
+    (f"{PW_WORD} is the word bluebird", "bluebird"),
+    (f"{PW_WORD} was reset to football", "football"),
+    (f"new {PW_WORD} is: hunter", "hunter"),
+    (f"the {PW_WORD} for the router is football", "football"),
+    (f"{PW_WORD} for wifi: bluebird", "bluebird"),
+]
+PASSWORD_PROSE_MORE = [f"{PW_WORD} is case-sensitive", f"my {PW_WORD} is expired", f"forgot my {PW_WORD} lol",
+                       f"{PW_WORD} is weak, fix it", f"{PW_WORD} is invalid.", f"{PW_WORD} is hashed with bcrypt",
+                       f"the {PW_WORD} is in 1password", f"what is my {PW_WORD}", f"{PW_WORD} is set",
+                       f"{PW_WORD} is still wrong", f"{PW_WORD} is now required"]
+
+
+class LeadInPasswords(Base):
+    """Words like "set to", "now", "just", "the word" or "for the router" before a password do not hide it."""
+
+    def test_value_after_lead_in_words_is_redacted(self):
+        texts = [t for t, _ in LEAD_IN_PASSWORDS]
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % texts)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), (text, value) in zip(json.loads(r.stdout), LEAD_IN_PASSWORDS):
+            self.assertNotIn(value, red, text)
+            self.assertIn("[REDACTED]", red, text)
+            self.assertIn("password-prose", rules, text)
+
+    def test_prose_still_passes(self):
+        texts = PASSWORD_PROSE + PASSWORD_PROSE_MORE
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % texts)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), s in zip(json.loads(r.stdout), texts):
+            self.assertEqual(red, s)
+            self.assertEqual(rules, [], s)
+
+
 class OutputFolder(Base):
     def test_existing_foreign_folder_is_refused(self):
         foreign = os.path.join(self.tmp, "someone-elses")
