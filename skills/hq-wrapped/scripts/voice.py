@@ -1,6 +1,7 @@
 """Words, swears, please/thanks and openers. Writes voice.json, allwords.json, spicy.json and sample.txt.
-Counts use every kept prompt in the Wrapped year. Quote outputs (spicy.json, sample.txt, longest_head) only use
-sessions whose scope is "company" and are redacted."""
+Counts use every kept prompt in the Wrapped year. Words, openers and typos (which name people, clients and
+products) and quote outputs (spicy.json, sample.txt, longest_head) only use sessions whose scope is "company",
+never another company's or general sessions, and are redacted."""
 import json, os, glob, re, collections, datetime as dt, sys
 
 HOME = os.path.expanduser("~")
@@ -118,7 +119,7 @@ for o in other_ais.other_sessions():
 
 # Redact first, so no secret can surface as a top word, typo, opener or quote.
 msgs = [(t, sources.redact(s), q) for t, s, q in msgs if not sources.mentions_other_company(s)]
-quotes = [(t, s) for t, s, q in msgs if q]
+quotes = [(t, s) for t, s, q in msgs if q and not sources.mentions_other_company(s, strict=True)]
 msgs = [(t, s) for t, s, q in msgs]
 
 STOP = set("""a an the and or but if then so to of in on at for with from by is are was were be been it its this that these those i you we he she they me my your our us them
@@ -141,10 +142,6 @@ hour = collections.Counter()
 for t, s in msgs:
     w = re.findall(r"[a-zA-Z][a-zA-Z']+", s)
     lengths.append(len(w))
-    for x in w:
-        x = x.lower().strip("'")
-        if len(x) > 2 and x not in STOP:
-            words[x] += 1
     if s[0].islower(): lower_start += 1
     if "?" in s: qmarks += 1
     if s[-1] not in ".!?)": nopunct += 1
@@ -153,8 +150,17 @@ for t, s in msgs:
     for m in SWEAR.findall(s): swears[m.lower()] += 1
     if STATUS.match(s): status += 1
     if CORR.match(s): correct += 1
-    if w: openers[" ".join(x.lower() for x in w[:2])] += 1
     hour[t.hour] += 1
+
+# Words, openers and typos come only from company-scoped prompts: they are the
+# person's proper nouns (people, clients, products), so they follow the quote rule.
+for t, s in quotes:
+    w = re.findall(r"[a-zA-Z][a-zA-Z']+", s)
+    for x in w:
+        x = x.lower().strip("'")
+        if len(x) > 2 and x not in STOP:
+            words[x] += 1
+    if w: openers[" ".join(x.lower() for x in w[:2])] += 1
 
 # misspellings: words not in the system dictionary, used 3+ times
 dic = set()

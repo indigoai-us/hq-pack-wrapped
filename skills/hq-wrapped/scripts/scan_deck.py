@@ -4,8 +4,10 @@ Usage: python3 -I scan_deck.py <index.html or deck folder>
 
 Checks every text file (.html, .htm, .js, .css, .json, .txt, .svg) with the same
 secret and personal-data rules as sources.redact() (keys, tokens, JWTs, private
-keys, password values, long ids, emails) and the other-company filter from
-sources.py. Prints the rule and line number of each hit, never the matched text.
+keys, password values, database passwords, long ids, emails, card numbers,
+SSNs, phone numbers, IP addresses, home folder paths) and the strict
+other-company filter from sources.py (another company's slug or name in plain
+text, even when it is an ordinary English word). Prints the rule and line number of each hit, never the matched text.
 Exits 0 when clean, 1 on any hit, 2 when the path cannot be read.
 Do not deploy when it exits non-zero."""
 import os, sys
@@ -32,7 +34,7 @@ def scan_file(path):
         for no, line in enumerate(f, 1):
             for rule in sources.scan_text(line):
                 hits.append((no, rule))
-            if sources.mentions_other_company(line):
+            if sources.mentions_other_company(line, strict=True):
                 hits.append((no, "other-company"))
     return hits
 

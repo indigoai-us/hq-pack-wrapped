@@ -159,7 +159,7 @@ for S in sessions:
         for pm in re.finditer(r"hq integrations (?:call|tools|run)[^;&|]*?--provider[ =]([\w.-]+)", cmd):
             hq_integrations[re.sub(r"^remote-(mcp-)?|-[0-9a-f]{16,}$", "", pm.group(1).lower()).replace("-dev", "").replace("-to", "")] += 1
         mm = re.search(r"\bhq dm (?:send )?[\"']?([\w@.#-]+)", cmd)
-        if mm and S["quote"] and not sources.mentions_other_company(mm.group(1)): dm_to[mm.group(1).lower().split("@")[0]] += 1  # recipient name only, no email address
+        if mm and S["quote"] and not sources.mentions_other_company(mm.group(1), strict=True): dm_to[mm.group(1).lower().split("@")[0]] += 1  # recipient name only, no email address
         if re.search(r"hq (secrets|run)\b", cmd):
             for nm in set(SECRET.findall(cmd)):
                 if nm not in ("HQ_ROOT", "AWS_PROFILE", "HOME", "PATH", "TMPDIR"): secret_names[nm] += 1
@@ -179,7 +179,7 @@ for S in sessions:
             except ValueError:
                 continue
             ctx = s[max(0, g.start() - 60):g.end() + 40].replace("\n", " ")
-            if 100 <= val <= 5e10 and S["quote"] and not sources.mentions_other_company(ctx): money.append((val, red(ctx), str(day)))
+            if 100 <= val <= 5e10 and S["quote"] and not sources.mentions_other_company(ctx, strict=True): money.append((val, red(ctx), str(day)))
         if S["quote"]:
             dump.append((t, S["id"], red(S["title"] or ""), red(s.replace("\n", " ⏎ "))[:600]))
 
@@ -236,7 +236,7 @@ for o in other_ais.other_sessions():
         models[o["model"]] += 1
     for t, tx in (o["prompts"] if o.get("scope") == "company" else []):
         dump.append((t, o["sid"], o["tool"].lower(), red(tx.replace("\n", " ⏎ "))[:600]))
-dump = [r for r in dump if not sources.mentions_other_company(r[3]) and not sources.mentions_other_company(r[2])]
+dump = [r for r in dump if not sources.mentions_other_company(r[3], strict=True) and not sources.mentions_other_company(r[2], strict=True)]
 dump.sort(key=lambda r: r[0])
 with open(OUTDIR + "/prompts.tsv", "w") as f:
     for t, sid, title, s in dump:
@@ -244,7 +244,7 @@ with open(OUTDIR + "/prompts.tsv", "w") as f:
 
 def dur(S):
     ts_ = sorted(S["times"]); return (ts_[-1] - ts_[0]).total_seconds() / 3600 if ts_ else 0
-quoted = [S for S in sessions if S["quote"] and not sources.mentions_other_company((S["title"] or "") + " " + S["prompts"][0][1][:120])]
+quoted = [S for S in sessions if S["quote"] and not sources.mentions_other_company((S["title"] or "") + " " + S["prompts"][0][1][:120], strict=True)]
 by_prompts = sorted(quoted, key=lambda S: -len(S["prompts"]))[:8]
 by_tools = sorted(quoted, key=lambda S: -sum(S["tools"].values()))[:5]
 med = lambda xs: statistics.median(xs) if xs else None
@@ -252,7 +252,7 @@ med = lambda xs: statistics.median(xs) if xs else None
 
 def names(counter, n):
     """Top n (name, count) pairs, redacted, without names of other companies."""
-    return [(red(str(k)), c) for k, c in counter.most_common() if not sources.mentions_other_company(str(k))][:n]
+    return [(red(str(k)), c) for k, c in counter.most_common() if not sources.mentions_other_company(str(k), strict=True)][:n]
 spans = {d: (day_last[d] - day_first[d]).total_seconds() / 3600 for d in day_first}
 mins = lambda t: t.hour * 60 + t.minute
 out = dict(
@@ -277,7 +277,7 @@ out = dict(
     top_by_tools=[(S["id"], red(S["title"]), sum(S["tools"].values()), str(S["prompts"][0][0].date()), red(S["prompts"][0][1][:120])) for S in by_tools],
     titled=sum(1 for S in sessions if S["title"]),
     titles=[(str(S["prompts"][0][0].date()), red(S["title"])) for S in sorted(quoted, key=lambda S: S["prompts"][0][0])
-            if S["title"] and not sources.mentions_other_company(S["title"])],
+            if S["title"] and not sources.mentions_other_company(S["title"], strict=True)],
     quoted_sessions=len(quoted),
     one_prompt_sessions=sum(1 for S in sessions if len(S["prompts"]) == 1),
 )
@@ -286,7 +286,7 @@ out['sources'] = sources.report()
 out['other_tools'] = dict(other_tools)
 out['hq_usage'] = dict(hq_cmds)
 proj = {k: v for k, v in project_sessions.items()
-        if not k.startswith("_") and not NOT_PROJECT.search(k) and not sources.mentions_other_company(k)}
+        if not k.startswith("_") and not NOT_PROJECT.search(k) and not sources.mentions_other_company(k, strict=True)}
 out['projects'] = dict(
     total=len(proj),
     returned=sum(1 for v in proj.values() if len(v) >= 2),
@@ -294,6 +294,6 @@ out['projects'] = dict(
     rule="distinct companies/<company>/projects/<name> folders worked in (cwd, tool inputs) across sessions with a typed prompt in %d; returned = worked in 2+ sessions" % sources.YEAR)
 out['codex_tokens'] = codex_tok
 out['total_tokens'] = sum(sum(c.values()) for c in tok.values())
-out['hq_integrations_used'] = [(k, n) for k, n in hq_integrations.most_common(15) if not sources.mentions_other_company(k)]
+out['hq_integrations_used'] = [(k, n) for k, n in hq_integrations.most_common(15) if not sources.mentions_other_company(k, strict=True)]
 json.dump(out, open(OUTDIR + "/mine.json", "w"), indent=1, default=str)
 print("ok", len(sessions), len(dump), os.path.getsize(OUTDIR + "/prompts.tsv"))
