@@ -77,8 +77,41 @@ def _phone(tok):
     return 10 <= sum(c.isdigit() for c in tok) <= 15
 
 
-def _ipv4(tok):
-    return tok not in ("0.0.0.0", "127.0.0.1", "255.255.255.255")
+def _ipv4(m):
+    """An IPv4 address, not loopback or unspecified, and not a version number ("version 1.2.3.4")."""
+    if m.group(0) in ("0.0.0.0", "127.0.0.1", "255.255.255.255"):
+        return False
+    before = m.string[max(0, m.start() - 16):m.start()].lower()
+    return not re.search(r"(?:\bv|\bver|\bversion|\brelease|\bbuild|\bbuild no\.?)\s*[:#]?\s*$", before)
+
+
+_WORDS = None
+
+
+def _english(word):
+    """True for a word in the system dictionary (empty when there is none)."""
+    global _WORDS
+    if _WORDS is None:
+        try:
+            _WORDS = {l.strip().lower() for l in open("/usr/share/dict/words", errors="ignore")}
+        except OSError:
+            _WORDS = set()
+    w = word.lower()
+    return w in _WORDS or w.rstrip("s") in _WORDS or w.rstrip("ed") in _WORDS or w.rstrip("ing") in _WORDS
+
+
+def _value_like(m):
+    """The word after "password is" looks like a value, not prose: it has a digit or a symbol,
+    or it is 8+ characters, or mixed case, and is not an ordinary English word.
+    "the password is wrong" and "password was reset" stay as they are."""
+    v = m.group(2).rstrip(".!?:)")  # sentence punctuation is not part of the value
+    if not v:
+        return False
+    if re.search(r"[\d\W_]", v):
+        return True
+    if _english(v):
+        return False
+    return len(v) >= 8 or (any(c.isupper() for c in v[1:]) and any(c.islower() for c in v))
 
 
 def _assigned(m):
@@ -88,6 +121,8 @@ def _assigned(m):
     v = m.group(2)
     if re.fullmatch(r"(?i)true|false|null|none|undefined|nil", v):
         return False
+    if re.fullmatch(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", v):
+        return False  # a reference to a variable, not a value
     if re.fullmatch(r"\d{1,6}", v):
         return bool(re.search(r"(?i)pass|pwd|secret", m.group(1)))
     return True
@@ -133,7 +168,7 @@ SECRET_RULES = [
         r"[\"']?([^\s\"',;<>]+)"), _assigned, r"\1[REDACTED]"),
     ("password-prose", re.compile(
         r"(?i)\b((?:password|passwd|passcode|passphrase|pwd|pw)(?:'s\s+|\s+(?:is|was|=|:)\s*(?:is\s+)?)\s*)[\"']?([^\s\"',;<>]+)"),
-     None, r"\1[REDACTED]"),
+     _value_like, r"\1[REDACTED]"),
     ("mysql-password", re.compile(
         r"((?i:\b(?:mysql|mariadb|mysqldump|mysqladmin|mysqlsh)\b)[^\n|;&]*?\s-p)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("cli-password", re.compile(r"((?i:\bredis-cli\b)[^\n|;&]*?\s-a\s+)[\"']?([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
@@ -150,16 +185,15 @@ SECRET_RULES = [
      lambda m: _phone(m.group(0)), "[REDACTED]"),
     ("phone", re.compile(r"(?<![\w.+])\+\d{1,3}(?:[ .-]?\d{2,4}){2,4}(?![\w-])"), lambda m: _phone(m.group(0)), "[REDACTED]"),
     ("ipv4", re.compile(r"(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w.])"),
-     lambda m: _ipv4(m.group(0)), "[REDACTED]"),
+     _ipv4, "[REDACTED]"),
     ("ssn", re.compile(r"(?i)(\b(?:ssn|social security(?: number| no\.?)?|soc\.? sec\.?)\b[^0-9\n]{0,20})(\d{3}[ .-]?\d{2}[ .-]?\d{4})(?!\d)"),
      None, r"\1[REDACTED]"),
     ("iban", re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b"), lambda m: _iban(m.group(0)), "[REDACTED]"),
     # Home folders: /Users/<name>, /home/<name>, file:///Users/<name>, C:\Users\<name>, C:/Users/<name>,
-    # JSON-escaped \/Users\/<name>, and ~/<path> (the path after ~ is personal too).
+    # JSON-escaped \/Users\/<name>. A ~/ path names no user, so it is left as is.
     ("home-path", re.compile(r"(?<![\w.])(/(?:Users|home)/)(?!Shared(?:/|\b))([^/\\\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("home-path", re.compile(r"(\\/(?:Users|home)\\/)(?!Shared\\)([^/\\\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("home-path", re.compile(r"(?i)\b([A-Z]:\\{1,2}Users\\{1,2})([^\\\s\"'<>]+)"), None, r"\1[REDACTED]"),
-    ("home-path", re.compile(r"(?<![\w~/.])(~/)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("long-blob", re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])"),
      lambda m: _blob(m.group(0)), "[REDACTED]"),
 ]
@@ -497,18 +531,27 @@ def open_lines(path):
 
 def classify(cwds, text):
     """Scope of a session: 'company', 'company-text', 'general' or 'other' (see the module notes)."""
+    # Folder rules only make a session company work when the folder is inside this
+    # HQ root (~/side/workspace/worktrees/acme-x is not acme's). Another company's
+    # folder anywhere still drops the session.
     verdicts = set()
     for cwd in cwds:
         cwd = cwd or ""
+        here = in_hq(cwd)
         m = re.search(r"/companies/([a-z0-9][a-z0-9-]+)(?:/|$)", cwd)
         if m:
-            verdicts.add("company" if m.group(1) == COMPANY else "other")
+            if m.group(1) != COMPANY:
+                verdicts.add("other")
+            elif here:
+                verdicts.add("company")
             continue
         m = REPO_IN_PATH.search(cwd)
         if m:
             co = repo_company(m.group(1))
-            if co:
-                verdicts.add("company" if co == COMPANY else "other")
+            if co and co != COMPANY:
+                verdicts.add("other")
+            elif co and here:
+                verdicts.add("company")
     if "other" in verdicts:
         return "other"
     counts = collections.Counter(COMP.findall(text))

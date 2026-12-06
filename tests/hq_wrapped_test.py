@@ -884,7 +884,7 @@ class OwnerConsent(DeployGate):
         r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), new, "acme")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         calls = read(self.hq_calls)
-        self.assertIn("deploy takedown hq-wrapped-alex --company acme", calls)
+        self.assertIn("deploy takedown 1 --company acme", calls)   # by app id
         self.assertNotIn("hq-wrapped-sam", calls.replace("deploy list", ""))
         self.assertEqual(calls.count("takedown"), 1)
 
@@ -941,12 +941,11 @@ ROUND2 = {
     "curl-u": j("cu", "rl -", "u ad", "min", ":", PW, " https://x"),
     "ssn-nodash": j("ssn 123", "45", "6789"),
     "iban": j("GB82 WEST ", "1234 5698 ", "7654 32"),
-    "tilde": "open ~/Documents/divorce.pdf",
     "file-url": j("file:///Us", "ers/jdoe/x.pdf"),
     "json-escaped": j("\\/Us", "ers\\/jdoe\\/x"),
 }
 ROUND2_PART = {"numeric-password": "482913", "db-pass": PW, "bare-pass": PW, "pw-is": PW, "password-s": PW, "redis": PW,
-               "sshpass": PW, "curl-u": PW, "ssn-nodash": "6789", "iban": "5698", "tilde": "divorce", "file-url": "jdoe",
+               "sshpass": PW, "curl-u": PW, "ssn-nodash": "6789", "iban": "5698", "file-url": "jdoe",
                "json-escaped": "jdoe"}
 ROUND2_SAFE = ["bypass: true", "compass=north", "max_token: 5", "the pass rate is 90%", "passes: 12"]
 
@@ -969,6 +968,129 @@ class RedactionRound2(Base):
         for (red, rules), s in zip(json.loads(r.stdout), ROUND2_SAFE):
             self.assertEqual(red, s)
             self.assertEqual(rules, [], s)
+
+
+# ----------------------------------------------------------------------------- terminal confirmation, folders, prose
+def _tty_in_pty(answer_fn, actions):
+    """Run consent._tty in a pty child (its own terminal) and answer it. Returns the child's result."""
+    import pty, re as _re, select, time
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            sys.path.insert(0, SCRIPTS)
+            import consent
+            r = consent._tty("t", ["one line"], actions)
+            sys.stdout.write("\nRESULT=%s\n" % r)
+            sys.stdout.flush()
+        finally:
+            os._exit(0)
+    buf, sent, deadline = b"", False, time.time() + 30
+    while time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        if not sent and b"cancels:" in buf:
+            code = _re.search(rb"type the code (\w+)", buf).group(1).decode()
+            os.write(fd, (answer_fn(code) + "\n").encode())
+            sent = True
+    os.waitpid(pid, 0)
+    os.close(fd)
+    m = _re.search(rb"RESULT=([^\r\n]*)", buf)
+    return m.group(1).decode() if m else None
+
+
+class TerminalConfirmation(unittest.TestCase):
+    """The terminal path works on a real terminal: the right code chooses, anything else is no."""
+
+    ACTIONS = ["Deploy", "Deploy and take down old"]
+
+    def test_right_code_chooses(self):
+        self.assertEqual(_tty_in_pty(lambda c: c + " 1", self.ACTIONS), "Deploy")
+        self.assertEqual(_tty_in_pty(lambda c: c + " 2", self.ACTIONS), "Deploy and take down old")
+
+    def test_anything_else_is_no(self):
+        self.assertEqual(_tty_in_pty(lambda c: "ZZZZZZ 1", self.ACTIONS), "None")
+        self.assertEqual(_tty_in_pty(lambda c: "", self.ACTIONS), "None")
+        self.assertEqual(_tty_in_pty(lambda c: c + " 9", self.ACTIONS), "None")
+
+
+class DialogAnswer(unittest.TestCase):
+    """The dialog's answer is read by exact button name (no dialog is shown here)."""
+
+    def parse(self, out, actions):
+        sys.path.insert(0, SCRIPTS)
+        import consent
+        return consent.parse_dialog(out, actions)
+
+    def test_exact_button(self):
+        acts = ["Deploy", "Deploy and take down old"]
+        self.assertEqual(self.parse("button returned:Deploy and take down old, gave up:false\n", acts), "Deploy and take down old")
+        self.assertEqual(self.parse("button returned:Deploy, gave up:false\n", acts), "Deploy")
+        self.assertIsNone(self.parse("button returned:Deploy, gave up:true\n", acts))
+        self.assertIsNone(self.parse("button returned:Something else, gave up:false\n", acts))
+        self.assertIsNone(self.parse("", acts))
+
+
+class FoldersOutsideHq(Base):
+    """Folder rules only count inside this HQ root."""
+
+    def test_outside_hq_lookalike_folders_are_not_company(self):
+        H = self.home
+        cases = {
+            H + "/side/workspace/worktrees/acme-notes/x": "general",
+            H + "/side/repos/private/acme-site": "general",
+            H + "/elsewhere/companies/acme/projects/p": "general",
+            H + "/elsewhere/companies/globex-industries/p": "other",
+            self.root + "/workspace/worktrees/acme-notes/x": "company",
+        }
+        r = self.py("import json, sources\nprint(json.dumps({c: sources.classify({c}, '') for c in %r}))" % list(cases))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), cases)
+
+    def test_outside_hq_worktree_is_not_quoted(self):
+        P = os.path.join(self.home, ".claude", "projects")
+        write(os.path.join(P, "-side", "s1.jsonl"), claude_session(self.home + "/side/workspace/worktrees/acme-notes/x",
+                                                                    ["letter to my landlord about the deposit"]))
+        for s in ("voice.py", "mine.py"):
+            r = self.run_script(s)
+            self.assertEqual(r.returncode, 0, f"{s}: {r.stderr[-2000:]}")
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        out = "".join(read(os.path.join(d, f)) for f in ("prompts.tsv", "sample.txt", "voice.json", "allwords.json"))
+        self.assertNotIn("landlord", out)
+
+
+ORDINARY = ["the password is wrong again", "my password is too short", "password was reset yesterday",
+            "the pw is fine", "password is wrong.", "run it from ~/hq", "cd ~/Downloads", "about ~/2 hours",
+            "version 1.2.3.4 shipped", "release 10.0.0.1 is out", "we upgraded to v2 today"]
+
+
+class OrdinaryTextPasses(Base):
+    def test_ordinary_lines_are_not_redacted_or_flagged(self):
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % ORDINARY)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), s in zip(json.loads(r.stdout), ORDINARY):
+            self.assertEqual(red, s)
+            self.assertEqual(rules, [], s)
+
+    def test_ordinary_deck_scans_clean(self):
+        d = os.path.join(self.tmp, "deck")
+        write(os.path.join(d, "index.html"), "<!doctype html>\n<html><body>\n" + "\n".join("<p>" + s + "</p>" for s in ORDINARY)
+              + "\n</body></html>\n")
+        r = self.run_script("scan_deck.py", d)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_value_like_password_is_still_redacted(self):
+        for s in (j("the pass", "word is ", PW), j("password is ", "Tr0ub4dor"), j("pw is ", "correcthorsebattery")):
+            r = self.py("import sources\nprint(sources.redact(%r))" % s)
+            self.assertIn("[REDACTED]", r.stdout, s)
+        r = self.py("import sources\nprint(sources.scan_text(%r))" % j("ssh into 10.", "20.30.", "40"))
+        self.assertIn("ipv4", r.stdout)
 
 
 class OutputFolder(Base):

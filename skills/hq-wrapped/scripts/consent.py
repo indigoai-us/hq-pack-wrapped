@@ -14,10 +14,11 @@ passing a flag.
 3. Otherwise there is no one to ask, and the answer is no.
 
 Only the deploy, share and send scripts in this folder ask; other commands do not."""
-import os, secrets, subprocess, sys
+import io, os, re, secrets, subprocess, sys
 
 OSASCRIPT = "/usr/bin/osascript"
 TIMEOUT = 600
+TTY = os.path.join("/dev", "tty")
 
 
 def _quote(s):
@@ -39,19 +40,29 @@ def _dialog(title, lines, actions):
     if r.returncode != 0:
         # -128 is the Cancel button. Anything else (no GUI session) means the dialog could not be shown.
         return None if "-128" in (r.stderr or "") else "unavailable"
-    out = r.stdout or ""
-    if "gave up:true" in out:
+    return parse_dialog(r.stdout or "", actions)
+
+
+def parse_dialog(out, actions):
+    """The action named exactly in osascript's "button returned:<name>, gave up:<bool>" output, or None."""
+    m = re.search(r"button returned:(.*?), gave up:(true|false)\s*$", out.strip(), re.S)
+    if not m or m.group(2) == "true":
         return None
-    for a in actions:
-        if f"button returned:{a}" in out:
-            return a
-    return None
+    return m.group(1) if m.group(1) in actions else None
 
 
 def _tty(title, lines, actions):
+    # A terminal is not seekable, so a buffered "r+" open fails on it. Open it the
+    # way the standard library's getpass does: os.open, an unbuffered FileIO and a
+    # TextIOWrapper.
     try:
-        tty = open("/dev/tty", "r+")
+        fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY)
     except OSError:
+        return "unavailable"
+    try:
+        tty = io.TextIOWrapper(io.FileIO(fd, "w+"), line_buffering=True)
+    except (OSError, ValueError):
+        os.close(fd)
         return "unavailable"
     code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(6))
     with tty:

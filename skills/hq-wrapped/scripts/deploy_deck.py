@@ -122,7 +122,8 @@ def preflight(app, company, regate):
 
 def old_apps(app, company, me):
     """The caller's own older personal Wrapped apps in this company (for example
-    hq-wrapped-<firstname>), never the team deck and never anyone else's."""
+    hq-wrapped-<firstname>), never the team deck and never anyone else's.
+    A list of (app id, name); an app without an id is left out."""
     d = hq_json("deploy", "list", "hq-wrapped-", "--company", company, "--json")
     if not isinstance(d, dict) or not isinstance(d.get("apps"), list):
         return []
@@ -132,8 +133,9 @@ def old_apps(app, company, me):
             continue
         name = str(a.get("name") or "")
         if (name.startswith("hq-wrapped-") and name != app and name != f"hq-wrapped-{company}"
-                and str(a.get("ownerId") or "") in me and a.get("status") not in ("inactive", "deleted")):
-            out.append(name)
+                and str(a.get("ownerId") or "") in me and a.get("status") not in ("inactive", "deleted")
+                and a.get("id")):
+            out.append((str(a["id"]), name))
     return sorted(out)
 
 
@@ -221,7 +223,7 @@ def main(argv):
             lines.append("Your app is public now; this puts the company gate back on.")
         actions = ["Deploy"]
         if older:
-            lines.append("Your older Wrapped page(s) still up: " + ", ".join(older) + ".")
+            lines.append("Your older Wrapped page(s) still up: " + ", ".join(n for _, n in older) + ".")
             actions.append("Deploy and take down old")
         choice = consent.ask("HQ Wrapped: deploy", lines, actions)
         if not choice:
@@ -243,12 +245,12 @@ def main(argv):
             return 3
         print("deploy_deck: deployed company-only (access mode checked after the deploy)")
         if older and choice == "Deploy and take down old":
-            for name in older:
-                ok = subprocess.run(["hq", "deploy", "takedown", name, "--company", company],
+            for app_id, name in older:  # by id, so a name can never resolve to another app
+                ok = subprocess.run(["hq", "deploy", "takedown", app_id, "--company", company],
                                     capture_output=True, text=True).returncode == 0
                 print(f"deploy_deck: older page {name} " + ("taken down" if ok else "could NOT be taken down; take it down in the HQ console"))
         elif older:
-            print("deploy_deck: your older Wrapped page(s) are still up: " + ", ".join(older)
+            print("deploy_deck: your older Wrapped page(s) are still up: " + ", ".join(n for _, n in older)
                   + ". Run this again and choose 'Deploy and take down old', or take them down in the HQ console.")
         return 0
     finally:

@@ -1,7 +1,7 @@
 ---
 name: hq-wrapped
 description: "Build a person's HQ Wrapped: a funny story-mode deck of their year with Claude, Codex, Cursor, Grok and HQ. Triggers: \"make my HQ Wrapped\", \"run hq-wrapped\", a teammate asks for your Wrapped."
-allowed-tools: Read, Write, Edit, Grep, Glob, Agent, Bash(python3 -I */hq-wrapped/scripts/stats.py*), Bash(python3 -I */hq-wrapped/scripts/voice.py*), Bash(python3 -I */hq-wrapped/scripts/mine.py*), Bash(python3 -I */hq-wrapped/scripts/hq_features.py*), Bash(python3 -I */hq-wrapped/scripts/team_card.py*), Bash(python3 -I */hq-wrapped/scripts/team_build.py*), Bash(python3 -I */hq-wrapped/scripts/scan_deck.py*), Bash(hq sync pull:*), Bash(mkdir:*), Bash(ls:*), Bash(bash core/scripts/hq-session.sh:*)
+allowed-tools: Read, Grep, Glob, Agent, Write(workspace/deploys/**), Edit(workspace/deploys/**), Bash(python3 -I .claude/skills/hq-wrapped/scripts/stats.py), Bash(python3 -I .claude/skills/hq-wrapped/scripts/voice.py), Bash(python3 -I .claude/skills/hq-wrapped/scripts/mine.py), Bash(python3 -I .claude/skills/hq-wrapped/scripts/hq_features.py), Bash(python3 -I .claude/skills/hq-wrapped/scripts/team_build.py), Bash(python3 -I .claude/skills/hq-wrapped/scripts/team_card.py:*), Bash(python3 -I .claude/skills/hq-wrapped/scripts/scan_deck.py:*), Bash(python3 -I packages/hq-pack-wrapped/skills/hq-wrapped/scripts/stats.py), Bash(python3 -I packages/hq-pack-wrapped/skills/hq-wrapped/scripts/voice.py), Bash(python3 -I packages/hq-pack-wrapped/skills/hq-wrapped/scripts/mine.py), Bash(python3 -I packages/hq-pack-wrapped/skills/hq-wrapped/scripts/hq_features.py), Bash(python3 -I packages/hq-pack-wrapped/skills/hq-wrapped/scripts/team_build.py), Bash(python3 -I packages/hq-pack-wrapped/skills/hq-wrapped/scripts/team_card.py:*), Bash(python3 -I packages/hq-pack-wrapped/skills/hq-wrapped/scripts/scan_deck.py:*), Bash(python3 -I core/packages/hq-pack-wrapped/skills/hq-wrapped/scripts/stats.py), Bash(python3 -I core/packages/hq-pack-wrapped/skills/hq-wrapped/scripts/voice.py), Bash(python3 -I core/packages/hq-pack-wrapped/skills/hq-wrapped/scripts/mine.py), Bash(python3 -I core/packages/hq-pack-wrapped/skills/hq-wrapped/scripts/hq_features.py), Bash(python3 -I core/packages/hq-pack-wrapped/skills/hq-wrapped/scripts/team_build.py), Bash(python3 -I core/packages/hq-pack-wrapped/skills/hq-wrapped/scripts/team_card.py:*), Bash(python3 -I core/packages/hq-pack-wrapped/skills/hq-wrapped/scripts/scan_deck.py:*), Bash(hq sync pull:*), Bash(mkdir -p workspace/deploys/:*), Bash(ls:*), Bash(bash core/scripts/hq-session.sh:*)
 compatibility: "Works across Claude Code, Codex CLI, Grok Build, and Antigravity. Requires hq CLI and python3. Reads session history on this Mac."
 metadata:
   hq_runtimes: "claude,codex,grok,antigravity"
@@ -14,8 +14,11 @@ Builds a personal year-in-review deck from the owner's own session history on
 this Mac and deploys it as a company-gated page that only company members can
 open.
 
-`$SK` below means this skill's folder (the directory holding this SKILL.md).
-Run commands from the HQ root.
+`$SK` below means `.claude/skills/hq-wrapped`, this skill's path from the HQ
+root (installed packs may also sit under `packages/hq-pack-wrapped/skills/` or
+`core/packages/hq-pack-wrapped/skills/`). Run commands from the HQ root with
+that relative path; the pre-approved commands match only these paths, and
+anything else asks first.
 
 Reference build: `$SK/template/example.html`. It is a
 six-card sample for a made-up person ("Alex" at "Acme") with invented numbers.
@@ -41,8 +44,14 @@ story with the owner's own.
   back instead. Every member of the company can open the page.
 - Never run `hq deploy`, `hq dm`, `hq sync push` or the project-summary
   deploy script yourself for this skill. The skill pre-approves only the
-  read-only scripts and `hq sync pull`; that is a convenience, not a lock, so
-  these rules are what keep a raw deploy or send from happening.
+  read-only scripts at the paths above, `hq sync pull`, and file writes under
+  `workspace/deploys/`. That list saves prompts; it does not block other
+  commands.
+- The confirmation in these scripts runs on the same computer and in the
+  same session as the agent. It makes sure the owner sees and approves each
+  step in normal use. An approval that has to hold even if the agent itself
+  misbehaves must come from outside the agent's process, for example a host
+  hook or an approval the owner gives in another app.
 
 ## 1. Mine the data
 
@@ -84,7 +93,8 @@ gets a scope from its folder and text:
 
 - `company`: the folder is under `companies/<company>/`, one of the
   company's repos, or a worktree of one of them
-  (`workspace/worktrees/<repo>/...`). These sessions count and may be quoted.
+  (`workspace/worktrees/<repo>/...`), inside this HQ. A folder with the same
+  shape outside HQ does not count. These sessions count and may be quoted.
 - `company-text`: the session ran inside HQ (for example at the HQ root) and
   its text names only this company's `companies/<company>/` folder. These
   count toward the numbers but are never quoted.
@@ -124,12 +134,14 @@ bearer tokens, GitLab, Hugging Face and xAI tokens, `password: <value>` and
 compound `NAME_PASSWORD=`, `NAME_PASS=`, `NAME_SECRET=` and `NAME_TOKEN=`
 values (numeric passwords included), `mysql -p<password>`,
 `redis-cli -a <password>`, `sshpass -p <password>`, `curl -u user:<password>`,
-"my password is ...", "pw is ...", passwords in URLs, long hex or base64
-strings, UUIDs, email addresses, card numbers, IBANs, SSNs (with or without
-dashes after "SSN"), phone numbers, IPv4 addresses, the user name in home
-folder paths (`/Users/<name>`, `/home/<name>`, `file:///Users/<name>`,
-`C:\Users\<name>`, JSON-escaped `\/Users\/<name>`) and the path after
-`~/` become `[REDACTED]`.
+"my password is ..." and "pw is ..." when the next word looks like a value
+(ordinary prose such as "the password is wrong" stays), passwords in URLs,
+long hex or base64 strings, UUIDs, email addresses, card numbers, IBANs, SSNs
+(with or without dashes after "SSN"), phone numbers, IPv4 addresses (not
+version numbers), and the user name in home folder paths (`/Users/<name>`,
+`/home/<name>`, `file:///Users/<name>`, `C:\Users\<name>`, JSON-escaped
+`\/Users\/<name>`) become `[REDACTED]`. A `~/` path names no user and is
+left as is.
 
 `mine.py` writes `prompts.tsv` (one quotable prompt per line, dated
 `YYYY-MM-DD`), plus `mine.json` (tools, models, tokens, shell commands, commits,
