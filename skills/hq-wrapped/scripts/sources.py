@@ -85,33 +85,26 @@ def _ipv4(m):
     return not re.search(r"(?:\bv|\bver|\bversion|\brelease|\bbuild|\bbuild no\.?)\s*[:#]?\s*$", before)
 
 
-_WORDS = None
-
-
-def _english(word):
-    """True for a word in the system dictionary (empty when there is none)."""
-    global _WORDS
-    if _WORDS is None:
-        try:
-            _WORDS = {l.strip().lower() for l in open("/usr/share/dict/words", errors="ignore")}
-        except OSError:
-            _WORDS = set()
-    w = word.lower()
-    return w in _WORDS or w.rstrip("s") in _WORDS or w.rstrip("ed") in _WORDS or w.rstrip("ing") in _WORDS
+# Words that describe a password rather than being one ("the password is wrong",
+# "password was reset", "my password is required"). Any other word after
+# "password is" is treated as the password and redacted, ordinary words included.
+PROSE_AFTER_PASSWORD = frozenset("""
+wrong reset expired required invalid incorrect missing changed set saved stored needed
+the a an not too still being now here below above in on for at to with from by of as and or but so
+case-sensitive correct right ok okay fine same different weak strong short long empty blank
+locked unlocked updated rotated encrypted hashed hidden shown visible broken working valid known
+unknown forgotten lost gone there my your our their his her its this that it just only never always
+already actually probably really very what which where also optional mandatory managed handled
+generated sent shared done good bad used reused rejected accepted protected masked removed deleted
+""".split())
 
 
 def _value_like(m):
-    """The word after "password is" looks like a value, not prose: it has a digit or a symbol,
-    or it is 8+ characters, or mixed case, and is not an ordinary English word.
-    "the password is wrong" and "password was reset" stay as they are."""
-    v = m.group(2).rstrip(".!?:)")  # sentence punctuation is not part of the value
+    """The word after "password is" is a value unless it is a prose word from PROSE_AFTER_PASSWORD."""
+    v = m.group(2).rstrip(".!?:),;")  # sentence punctuation is not part of the value
     if not v:
         return False
-    if re.search(r"[\d\W_]", v):
-        return True
-    if _english(v):
-        return False
-    return len(v) >= 8 or (any(c.isupper() for c in v[1:]) and any(c.islower() for c in v))
+    return v.lower() not in PROSE_AFTER_PASSWORD
 
 
 def _assigned(m):

@@ -134,8 +134,9 @@ bearer tokens, GitLab, Hugging Face and xAI tokens, `password: <value>` and
 compound `NAME_PASSWORD=`, `NAME_PASS=`, `NAME_SECRET=` and `NAME_TOKEN=`
 values (numeric passwords included), `mysql -p<password>`,
 `redis-cli -a <password>`, `sshpass -p <password>`, `curl -u user:<password>`,
-"my password is ..." and "pw is ..." when the next word looks like a value
-(ordinary prose such as "the password is wrong" stays), passwords in URLs,
+the word after "my password is ..." or "pw is ..." (unless it is a word that
+describes the password, such as "wrong", "reset" or "required", so "the
+password is wrong" stays), passwords in URLs,
 long hex or base64 strings, UUIDs, email addresses, card numbers, IBANs, SSNs
 (with or without dashes after "SSN"), phone numbers, IPv4 addresses (not
 version numbers), and the user name in home folder paths (`/Users/<name>`,

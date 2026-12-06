@@ -1093,6 +1093,44 @@ class OrdinaryTextPasses(Base):
         self.assertIn("ipv4", r.stdout)
 
 
+WORD_PASSWORDS = ["sunshine", "dragon", "letmein", "qwerty", "football", "bluebird", "summer"]
+PASSWORD_PROSE = ["password is wrong", "password was reset", "my password is required", "the password is wrong again",
+                  "my password is too short", "the pw is fine", "password is wrong."]
+
+
+class WordPasswords(Base):
+    """A password that is an ordinary word is still redacted; words that describe a password are not."""
+
+    def test_word_passwords_are_redacted_and_scanned(self):
+        lines = []
+        for w in WORD_PASSWORDS:
+            lines += [j("my pass", "word is ", w), j("the wifi pass", "word is ", w), j("pw is ", w)]
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % lines)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), s in zip(json.loads(r.stdout), lines):
+            word = s.rsplit(" ", 1)[1]
+            self.assertNotIn(word, red, s)
+            self.assertIn("[REDACTED]", red, s)
+            self.assertIn("password-prose", rules, s)
+
+    def test_prose_about_a_password_passes(self):
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % PASSWORD_PROSE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), s in zip(json.loads(r.stdout), PASSWORD_PROSE):
+            self.assertEqual(red, s)
+            self.assertEqual(rules, [], s)
+
+    def test_deck_with_a_word_password_fails_the_scan(self):
+        d = os.path.join(self.tmp, "deck")
+        write(os.path.join(d, "index.html"), "<!doctype html>\n<html><body>\n<p>" + j("my pass", "word is ", "sunshine")
+              + "</p>\n<p>password is wrong</p>\n</body></html>\n")
+        r = self.run_script("scan_deck.py", d)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("index.html:3: password-prose", r.stdout)
+        self.assertNotIn("index.html:4:", r.stdout)
+        self.assertNotIn("sunshine", r.stdout + r.stderr)
+
+
 class OutputFolder(Base):
     def test_existing_foreign_folder_is_refused(self):
         foreign = os.path.join(self.tmp, "someone-elses")
