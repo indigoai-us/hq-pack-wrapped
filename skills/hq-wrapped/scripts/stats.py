@@ -220,3 +220,5 @@ STATS_OUT = dict(
 )
 json.dump(STATS_OUT, open(OUTDIR + "/stats.json", "w"), default=str, indent=1)
 print(json.dumps(STATS_OUT, default=str, indent=1))
+if sources.general_hint():
+    print(sources.general_hint(), file=sys.stderr)

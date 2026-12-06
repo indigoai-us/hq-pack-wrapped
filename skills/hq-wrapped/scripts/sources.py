@@ -9,9 +9,11 @@ The year is WRAPPED_YEAR when set, else the current year.
 
 Every session gets a scope:
   company  the session clearly belongs to the Wrapped company (its folder is
-           under companies/<company>/ or one of the company's repos, or it ran
-           inside HQ and its text only names this company). Its prompts and
+           under companies/<company>/, one of the company's repos, or a
+           workspace/worktrees/<repo>/ worktree of one). Its prompts and
            titles may be quoted. Having only one company does not change this.
+  company-text  ran inside HQ (for example at the HQ root) and its text names only
+           this company's folders. Counts toward the numbers; never quoted.
   general  folder is the HQ root, an unmapped repo, outside HQ or unknown, and
            the text does not mostly name another company. Left out of every
            number by default (WRAPPED_COUNT_GENERAL=1 counts it toward totals);
@@ -80,11 +82,28 @@ def _ipv4(tok):
 
 
 def _assigned(m):
-    """A secret-looking value after "KEY=": not a small number, a boolean or null."""
-    return not re.fullmatch(r"(?i)\d{1,6}|true|false|null|none|undefined|nil", m.group(2))
+    """A secret-looking value after "KEY=". Booleans and null are never secrets. A small number is
+    left alone only after a token or key name (max_token: 5); after a password or pass name every
+    value counts, so a numeric password is redacted."""
+    v = m.group(2)
+    if re.fullmatch(r"(?i)true|false|null|none|undefined|nil", v):
+        return False
+    if re.fullmatch(r"\d{1,6}", v):
+        return bool(re.search(r"(?i)pass|pwd|secret", m.group(1)))
+    return True
 
 
-_KEYWORD = r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key)"
+def _iban(tok):
+    """An IBAN: country code, check digits and a valid mod-97 check."""
+    s = re.sub(r"\s", "", tok).upper()
+    if not 15 <= len(s) <= 34:
+        return False
+    n = "".join(str(int(c, 36)) for c in s[4:] + s[:4])
+    return int(n) % 97 == 1
+
+
+_KEYWORD = (r"(?:[A-Za-z0-9_.-]*?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key)"
+            r"|(?:[A-Za-z0-9.-]*[_.-])?pass)")
 
 # (rule name, regex, check on the match object or None, replacement)
 # The replacement keeps a key name and hides only its value for "name: value" rules.
@@ -98,7 +117,7 @@ SECRET_RULES = [
     ("npm-token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), None, "[REDACTED]"),
     ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), None, "[REDACTED]"),
     ("github-pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}"), None, "[REDACTED]"),
-    ("gitlab-token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), None, "[REDACTED]"),
+    ("gitlab-token", re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}"), None, "[REDACTED]"),
     ("huggingface-token", re.compile(r"\bhf_[A-Za-z0-9]{30,}"), None, "[REDACTED]"),
     ("xai-key", re.compile(r"\bxai-[A-Za-z0-9]{20,}"), None, "[REDACTED]"),
     ("slack-token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), None, "[REDACTED]"),
@@ -110,12 +129,16 @@ SECRET_RULES = [
     # KEY=value with the key word anywhere in a compound name: PGPASSWORD=, MY_SERVICE_SECRET=,
     # client_secret:, api-key =>. "tokens: 40" and "passwordProtected: false" are not keys.
     ("secret-assignment", re.compile(
-        r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*?" + _KEYWORD + r"(?:[_.-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|=>)\s*)"
+        r"(?i)(?<![A-Za-z0-9_.-])(" + _KEYWORD + r"(?:[_.-][A-Za-z0-9]+)*[\"']?\s*(?:[:=]|=>)\s*)"
         r"[\"']?([^\s\"',;<>]+)"), _assigned, r"\1[REDACTED]"),
     ("password-prose", re.compile(
-        r"(?i)\b((?:password|passwd|passcode|passphrase)\s+(?:is|was|=)\s+)[\"']?([^\s\"',;<>]+)"), None, r"\1[REDACTED]"),
+        r"(?i)\b((?:password|passwd|passcode|passphrase|pwd|pw)(?:'s\s+|\s+(?:is|was|=|:)\s*(?:is\s+)?)\s*)[\"']?([^\s\"',;<>]+)"),
+     None, r"\1[REDACTED]"),
     ("mysql-password", re.compile(
         r"((?i:\b(?:mysql|mariadb|mysqldump|mysqladmin|mysqlsh)\b)[^\n|;&]*?\s-p)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
+    ("cli-password", re.compile(r"((?i:\bredis-cli\b)[^\n|;&]*?\s-a\s+)[\"']?([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
+    ("cli-password", re.compile(r"((?i:\bsshpass\b)[^\n|;&]*?\s-p\s*)[\"']?([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
+    ("cli-password", re.compile(r"((?i:\bcurl\b)[^\n|;&]*?\s(?:-u|--user)[\s=]+[\"']?[^:\s\"']+:)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("url-credentials", re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@\"'<>]+:)([^@\s/\"'<>]+)(@)"), None, r"\1[REDACTED]\3"),
     ("aws-secret-key", re.compile(r"(?<![A-Za-z0-9/+=])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])"),
      lambda m: _aws_secret(m.group(0)), "[REDACTED]"),
@@ -128,8 +151,15 @@ SECRET_RULES = [
     ("phone", re.compile(r"(?<![\w.+])\+\d{1,3}(?:[ .-]?\d{2,4}){2,4}(?![\w-])"), lambda m: _phone(m.group(0)), "[REDACTED]"),
     ("ipv4", re.compile(r"(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w.])"),
      lambda m: _ipv4(m.group(0)), "[REDACTED]"),
-    ("home-path", re.compile(r"(?<![\w/])(/(?:Users|home)/)(?!Shared(?:/|\b))([^/\s\"'<>]+)"), None, r"\1[REDACTED]"),
+    ("ssn", re.compile(r"(?i)(\b(?:ssn|social security(?: number| no\.?)?|soc\.? sec\.?)\b[^0-9\n]{0,20})(\d{3}[ .-]?\d{2}[ .-]?\d{4})(?!\d)"),
+     None, r"\1[REDACTED]"),
+    ("iban", re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b"), lambda m: _iban(m.group(0)), "[REDACTED]"),
+    # Home folders: /Users/<name>, /home/<name>, file:///Users/<name>, C:\Users\<name>, C:/Users/<name>,
+    # JSON-escaped \/Users\/<name>, and ~/<path> (the path after ~ is personal too).
+    ("home-path", re.compile(r"(?<![\w.])(/(?:Users|home)/)(?!Shared(?:/|\b))([^/\\\s\"'<>]+)"), None, r"\1[REDACTED]"),
+    ("home-path", re.compile(r"(\\/(?:Users|home)\\/)(?!Shared\\)([^/\\\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("home-path", re.compile(r"(?i)\b([A-Z]:\\{1,2}Users\\{1,2})([^\\\s\"'<>]+)"), None, r"\1[REDACTED]"),
+    ("home-path", re.compile(r"(?<![\w~/.])(~/)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("long-blob", re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])"),
      lambda m: _blob(m.group(0)), "[REDACTED]"),
 ]
@@ -152,7 +182,7 @@ def scan_text(text):
     hits = []
     for name, rx, check, _ in SECRET_RULES:
         for m in rx.finditer(text):
-            if rx.groups >= 2 and (m.group(2) or "").startswith("[REDACTED]"):
+            if rx.groups >= 2 and m.group(2) == "[REDACTED]":
                 continue  # the value was already redacted
             if check is None or check(m):
                 hits.append(name)
@@ -314,7 +344,9 @@ def _repo_map():
 
 
 REPOS = _repo_map()
-REPO_IN_PATH = re.compile(r"(?:^|/)repos/(?:public|private)/([^/\s\"']+)")
+# A repo folder: repos/public/<repo>, repos/private/<repo>, or a git worktree of it at
+# workspace/worktrees/<repo>/<branch>. Either one maps through repo_company().
+REPO_IN_PATH = re.compile(r"(?:^|/)(?:repos/(?:public|private)|workspace/worktrees)/([^/\s\"']+)")
 
 
 def repo_company(name):
@@ -398,10 +430,22 @@ def mentions_other_company(text, strict=False):
         co = repo_company(m.group(1))
         if co and co != COMPANY:
             return True
-    text = OWN_WORDS.sub(" ", text)
-    if strict and OTHER_WORDS_STRICT and OTHER_WORDS_STRICT.search(text):
+    # Run on the original text. A match is ignored only when it sits entirely inside a
+    # span of this company's own slug or name, so "acme-labs" and "Acme Labs" still
+    # count as another company when bound to acme, and "acme" inside "acme-labs" does
+    # not count when bound to acme-labs.
+    own = [m.span() for m in OWN_WORDS.finditer(text)]
+
+    def foreign(rx):
+        for m in rx.finditer(text):
+            a, b = m.span()
+            if not any(s <= a and b <= e for s, e in own):
+                return True
+        return False
+
+    if strict and OTHER_WORDS_STRICT and foreign(OTHER_WORDS_STRICT):
         return True
-    return bool(OTHER_WORDS and OTHER_WORDS.search(text))
+    return bool(OTHER_WORDS and foreign(OTHER_WORDS))
 
 
 def clean(text):
@@ -452,7 +496,7 @@ def open_lines(path):
 
 
 def classify(cwds, text):
-    """Scope of a session: 'company', 'general' or 'other' (see the module notes)."""
+    """Scope of a session: 'company', 'company-text', 'general' or 'other' (see the module notes)."""
     verdicts = set()
     for cwd in cwds:
         cwd = cwd or ""
@@ -475,12 +519,13 @@ def classify(cwds, text):
     if "company" in verdicts:
         return "company"
     # The text rule only applies inside HQ (for example a session at the HQ root
-    # that only works on companies/<company>/ files). A session that ran outside
+    # that only works on companies/<company>/ files). Such a session counts toward
+    # the numbers but is never quoted ("company-text"). A session that ran outside
     # HQ, or has no known folder, is never company work, even when this is the
     # only company on the machine.
     real = [c for c in cwds if c and not c.startswith("__")]
     if mine and not others and real and all(in_hq(c) for c in real):
-        return "company"
+        return "company-text"
     return "general"
 
 
@@ -579,6 +624,15 @@ def codex_files():
         if _keep(p, cwds, body, "codex"):
             out.append(p)
     return out
+
+
+def general_hint():
+    """One line for the owner: how many sessions were left out as general, and how to count them."""
+    n = sum(v for k, v in STATS.items() if k.endswith("_general"))
+    if not n or COUNT_GENERAL:
+        return ""
+    return (f"hq-wrapped: {n} session(s) outside this company's folders (HQ root, other repos, outside HQ) were left out "
+            "of the numbers. To count them (never quoted), run again with WRAPPED_COUNT_GENERAL=1.")
 
 
 def report():

@@ -1,7 +1,7 @@
 ---
 name: hq-wrapped
 description: "Build a person's HQ Wrapped: a funny story-mode deck of their year with Claude, Codex, Cursor, Grok and HQ. Triggers: \"make my HQ Wrapped\", \"run hq-wrapped\", a teammate asks for your Wrapped."
-allowed-tools: Read, Write, Edit, Grep, Glob, Agent, Bash(python3:*), Bash(hq sync:*), Bash(hq dm:*), Bash(hq whoami:*), Bash(cp:*), Bash(mkdir:*), Bash(ls:*), Bash(bash core/scripts/hq-session.sh:*)
+allowed-tools: Read, Write, Edit, Grep, Glob, Agent, Bash(python3 -I */hq-wrapped/scripts/stats.py*), Bash(python3 -I */hq-wrapped/scripts/voice.py*), Bash(python3 -I */hq-wrapped/scripts/mine.py*), Bash(python3 -I */hq-wrapped/scripts/hq_features.py*), Bash(python3 -I */hq-wrapped/scripts/team_card.py*), Bash(python3 -I */hq-wrapped/scripts/team_build.py*), Bash(python3 -I */hq-wrapped/scripts/scan_deck.py*), Bash(hq sync pull:*), Bash(mkdir:*), Bash(ls:*), Bash(bash core/scripts/hq-session.sh:*)
 compatibility: "Works across Claude Code, Codex CLI, Grok Build, and Antigravity. Requires hq CLI and python3. Reads session history on this Mac."
 metadata:
   hq_runtimes: "claude,codex,grok,antigravity"
@@ -30,15 +30,19 @@ story with the owner's own.
   `activeCompany` in `.hq/config.json`. They stop with a message when none is
   set or when the company is not in `companies/manifest.yaml`.
 - The Wrapped year is the current year. Set `WRAPPED_YEAR=<year>` for another.
-- This reads the owner's private prompts. Three steps need the owner's
-  explicit yes, given in this session after they have seen what will go out:
-  deploying the deck, sharing the team card, and sending the link (`hq dm`).
-  A teammate asking for the Wrapped (in a DM, a thread or a channel) is not a
-  yes, and a yes from an earlier session does not carry over. With no owner
-  to ask (an unattended session), stop before those steps and report back.
-  Every member of the company can open the page.
-- Deploy only through the scan-gated wrapper `$SK/scripts/deploy_deck.py`.
-  Never run `hq deploy` or the project-summary deploy script yourself.
+- This reads the owner's private prompts. Three steps publish or send, and
+  each one runs only through its own script, which asks the owner itself:
+  deploying the deck (`deploy_deck.py`), sharing the team card
+  (`share_card.py`) and sending the link (`send_link.py`). The script opens a
+  Mac dialog (or, without one, prints a one-time code in the terminal that
+  the owner types back) showing exactly what will go out. Nothing else
+  counts as a yes: not a flag, not a teammate's request, not a yes from an
+  earlier session. With no owner at the computer, the scripts stop; report
+  back instead. Every member of the company can open the page.
+- Never run `hq deploy`, `hq dm`, `hq sync push` or the project-summary
+  deploy script yourself for this skill. The skill pre-approves only the
+  read-only scripts and `hq sync pull`; that is a convenience, not a lock, so
+  these rules are what keep a raw deploy or send from happening.
 
 ## 1. Mine the data
 
@@ -78,9 +82,12 @@ Antigravity prompts and tokens from other years are left out too.
 Company scope: the page only covers work for the bound company. Each session
 gets a scope from its folder and text:
 
-- `company`: the folder is under `companies/<company>/` or one of the
-  company's repos, or the session ran inside HQ and its text names only this
-  company. These sessions count and may be quoted.
+- `company`: the folder is under `companies/<company>/`, one of the
+  company's repos, or a worktree of one of them
+  (`workspace/worktrees/<repo>/...`). These sessions count and may be quoted.
+- `company-text`: the session ran inside HQ (for example at the HQ root) and
+  its text names only this company's `companies/<company>/` folder. These
+  count toward the numbers but are never quoted.
 - `general`: the HQ root, a repo that is not mapped to any company, a
   folder outside HQ, or no known folder (for example a Cursor chat whose
   folder cannot be told apart from another one). These are left out of every
@@ -88,7 +95,8 @@ gets a scope from its folder and text:
   `companies/manifest.yaml`. `WRAPPED_COUNT_GENERAL=1` counts them toward
   totals if the owner asks; they are still never quoted (not in
   `prompts.tsv`, `spicy.json`, `sample.txt`, titles, top words, typos,
-  openers or any other list).
+  openers or any other list). `stats.py` prints how many were left out and
+  this hint; tell the owner.
 - `other`: another company's folder or repo, or text that mostly names
   another company. Dropped.
 
@@ -113,11 +121,15 @@ Every prompt- and title-derived string is passed through the shared
 redaction in `sources.py` before it is written: API keys and tokens (Stripe,
 Google, npm, GitHub, Slack, AWS, OpenAI-style), JWTs, private key blocks,
 bearer tokens, GitLab, Hugging Face and xAI tokens, `password: <value>` and
-compound `NAME_PASSWORD=`, `NAME_SECRET=` and `NAME_TOKEN=` values,
-`mysql -p<password>`, "my password is ...", passwords in URLs, long hex or
-base64 strings, UUIDs, email addresses, card numbers, SSNs, phone numbers,
-IPv4 addresses and the user name in home folder paths (`/Users/<name>`,
-`/home/<name>`) become `[REDACTED]`.
+compound `NAME_PASSWORD=`, `NAME_PASS=`, `NAME_SECRET=` and `NAME_TOKEN=`
+values (numeric passwords included), `mysql -p<password>`,
+`redis-cli -a <password>`, `sshpass -p <password>`, `curl -u user:<password>`,
+"my password is ...", "pw is ...", passwords in URLs, long hex or base64
+strings, UUIDs, email addresses, card numbers, IBANs, SSNs (with or without
+dashes after "SSN"), phone numbers, IPv4 addresses, the user name in home
+folder paths (`/Users/<name>`, `/home/<name>`, `file:///Users/<name>`,
+`C:\Users\<name>`, JSON-escaped `\/Users\/<name>`) and the path after
+`~/` become `[REDACTED]`.
 
 `mine.py` writes `prompts.tsv` (one quotable prompt per line, dated
 `YYYY-MM-DD`), plus `mine.json` (tools, models, tokens, shell commands, commits,
@@ -253,22 +265,20 @@ commits, deploys, please/thanks/swear counts, top words (from this company's
 sessions only), persona. It has no prompts or quotes and no count of work for
 other companies or outside work. `team_card.py` scans every field with the
 deck scan before it writes the card; if it prints `NOT WRITTEN`, fix the
-flagged input and run it again. Show the owner the printed card and copy and
-push it only on their yes in this session.
+flagged input and run it again. `share_card.py` scans it again, shows the
+owner the card in its confirmation, and only on Share copies it to
+`companies/<company>/projects/hq-wrapped/team/` and pushes that one file.
+Exit 4 means the owner did not confirm; nothing was shared.
 
 ```bash
 python3 -I $SK/scripts/team_card.py --name "<First Last>" --email <their email> --persona "<persona title>" --persona-line "<one line>"
-# only when the line above exited 0 and the owner said yes:
-mkdir -p companies/<company>/projects/hq-wrapped/team
-cp workspace/hq-wrapped/<company>/team-card.json companies/<company>/projects/hq-wrapped/team/<email with @ and . as dashes>.json
-hq sync push --company <company> companies/<company>/projects/hq-wrapped/team
+python3 -I $SK/scripts/share_card.py
 ```
 
 ## 5. Scan, deploy and report back
 
-Run this only after the owner said yes to deploying in this session. Deploy
-only through `deploy_deck.py`; never run `hq deploy` or the deploy script
-directly. It copies the deck to a private staging folder, refuses file types
+Deploy only through `deploy_deck.py`; never run `hq deploy` or the deploy
+script directly. It copies the deck to a private staging folder, refuses file types
 the scan cannot read, scans every file for keys, tokens, password values,
 long ids, emails, card numbers, phone numbers, home folder paths and other
 company names, and deploys the scanned copy company-gated only when the scan
@@ -285,14 +295,27 @@ flagged line and run it again. To check a deck without deploying, run
 Before it deploys, it checks the app name in the company's deploy org. It
 refuses (exit 3) when an app with that name belongs to someone else, and when
 the owner's own app with that name is public. A Wrapped deck is company-only:
-for the owner's own public app, ask them, and only on their yes run it again
-with `--regate` to put the company gate back on. It never makes or keeps an
-app public. After the deploy it reads the access mode back and fails (and
-takes the app down) unless it is `company`.
+for the owner's own public app, run it again with `--regate` to put the
+company gate back on; the confirmation says so. It never makes or keeps an
+app public.
 
-Confirm `LIVE=` and `deploy_deck: deployed company-only`. Then, only on the
-owner's yes in this session, DM the link to whoever asked for it with
-`hq dm <their email> "<message with link>"`.
+Then it asks the owner (Mac dialog, or a one-time code in the terminal). The
+question names the app, the company and the file count. If the owner still
+has an older Wrapped page of their own up (for example
+`hq-wrapped-<firstname>` from before names became unique), it lists it and
+offers "Deploy and take down old". It only ever lists and takes down the
+owner's own apps. Exit 4 means the owner did not confirm; nothing was
+deployed. After the deploy it reads the access mode back and fails (and
+takes the app down) unless it is `company`, and then reports what happened
+to the older pages.
+
+Confirm `LIVE=` and `deploy_deck: deployed company-only`. Then send the link
+to whoever asked for it; the owner confirms the recipient and the exact
+message:
+
+```bash
+python3 -I $SK/scripts/send_link.py <their email> "<message with link>"
+```
 
 ## Company Wrapped (team mode)
 

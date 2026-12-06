@@ -1,8 +1,8 @@
 """Behavior tests for skills/hq-wrapped/scripts: redaction, the deck scanner,
 company scoping, the Wrapped year, the private output folder and light history,
-plus the privacy fixes from the 2026-12-06 review (single-company scope, Cursor
-folders, Grok dates, team card scope and scan, deploy app ownership and access
-mode, new redaction shapes, plain-word company names).
+plus company scope with one company, Cursor folders, Grok dates, the team card,
+deploy app ownership and access mode, owner confirmation, more redaction shapes
+and company names that are ordinary words.
 
 Run: python3 -I -B tests/hq_wrapped_test.py   (called by tests/run.sh)
 
@@ -125,7 +125,21 @@ class Base(unittest.TestCase):
         e.update(kw)
         return {k: v for k, v in e.items() if v is not None}
 
+    # What the fake owner answers when a script asks for consent (None = no answer).
+    answer = None
+    ASKS = ("deploy_deck.py", "send_link.py", "share_card.py")
+
     def run_script(self, name, *args, **env):
+        if name in self.ASKS:
+            # consent.ask is replaced in-process: a test never opens a real dialog or reads the terminal.
+            mod = name[:-3]
+            code = ("import sys; sys.path.insert(0, %r)\nimport consent\n"
+                    "def fake(title, lines, actions):\n"
+                    "    print('ASKED: ' + ' | '.join(lines) + ' || ' + ' / '.join(actions))\n"
+                    "    return %r\n"
+                    "consent.ask = fake\nimport %s\nsys.exit(%s.main([%r] + %r))") % (SCRIPTS, self.answer, mod, mod, name, list(args))
+            return subprocess.run([sys.executable, "-I", "-B", "-c", code], cwd=self.root, env=self.env(**env),
+                                  capture_output=True, text=True, timeout=300)
         return subprocess.run([sys.executable, "-I", "-B", os.path.join(SCRIPTS, name), *args], cwd=self.root,
                               env=self.env(**env), capture_output=True, text=True, timeout=300)
 
@@ -224,6 +238,10 @@ class Company(Base):
             R + "/repos/private/acme-site": "company",           # slug prefix
             R + "/repos/private/globex-industries-api": "other", # another company's repo
             R + "/repos/private/unmapped-tool": "general",
+            R + "/workspace/worktrees/rocket-app/feat-x": "company",   # worktree of a manifest repo
+            R + "/workspace/worktrees/acme-site/feat-y": "company",    # worktree, slug prefix
+            R + "/workspace/worktrees/globex-industries-api/z": "other",
+            R + "/workspace/worktrees/unmapped-tool/z": "general",
             R: "general",
         }
         r = self.py("import json, sources\nprint(json.dumps({c: sources.classify({c}, '') for c in %r}))" % list(cases))
@@ -232,7 +250,7 @@ class Company(Base):
         r = self.py("import sources\nprint(sources.classify({%r}, 'companies/globex-industries/a companies/globex-industries/b'))" % R)
         self.assertEqual(r.stdout.strip(), "other")
         r = self.py("import sources\nprint(sources.classify({%r}, 'see companies/acme/knowledge/x'))" % R)
-        self.assertEqual(r.stdout.strip(), "company")
+        self.assertEqual(r.stdout.strip(), "company-text")   # counted, never quoted
 
     def test_output_folder_is_private_and_per_company(self):
         r = self.py("import sources\nprint(sources.out_dir())", WRAPPED_OUT=None)
@@ -317,6 +335,8 @@ class Pipeline(Base):
 class DeployGate(Base):
     """deploy_deck.py must run the deck scan and only call the deploy script when it is clean."""
 
+    answer = "Deploy"
+
     def setUp(self):
         super().setUp()
         self.calls = os.path.join(self.tmp, "deploy-calls.txt")
@@ -335,9 +355,10 @@ class DeployGate(Base):
             "open(%r, 'a').write(' '.join(a) + '\\n')" % self.hq_calls,
             "st = json.load(open(%r))" % self.state,
             "if a[:1] == ['whoami']: print(json.dumps({'sub': st['me']})); sys.exit(0)",
-            "if a[:2] == ['deploy', 'list']: print(json.dumps({'apps': st['apps']})); sys.exit(0)",
+            "if a[:2] == ['deploy', 'list']: print(json.dumps({'apps': [x for x in st['apps'] if a[2] in x['name']]})); sys.exit(0)",
             "if a[:2] == ['deploy', 'inspect']: print(json.dumps({'accessMode': st.get('final', 'company')})); sys.exit(0)",
             "if a[:2] == ['deploy', 'takedown']: sys.exit(0)",
+            "if a[:2] in (['dm', 'send'], ['sync', 'push']): sys.exit(0)",
             "sys.exit(1)",
         ]) + "\n")
         os.chmod(os.path.join(self.bin, "hq"), 0o755)
@@ -488,7 +509,7 @@ class DeployGate(Base):
         self.assertFalse(self.deployed())
 
 
-# ----------------------------------------------------------------------------- privacy fixes (review 2026-12-06)
+# ----------------------------------------------------------------------------- company scope, Cursor, Grok, team card, deploy
 def set_manifest(root, companies):
     """Rewrite the manifest with [(slug, name)] plus personal."""
     lines = ["companies:"]
@@ -501,7 +522,7 @@ PERSONAL = "help me write a letter about my landlord dispute with Bob Jones"
 
 
 class SingleCompanyScope(Base):
-    """C1: with one company, a session outside HQ is not company work and is never quoted."""
+    """With one company, a session outside HQ is not company work and is never quoted."""
 
     def setUp(self):
         super().setUp()
@@ -529,7 +550,7 @@ class SingleCompanyScope(Base):
                     "sources.classify({%r}, 'see companies/acme/x'), sources.classify(set(), 'see companies/acme/x')]))"
                     % (self.home + "/sideproject", self.root))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), ["general", "company", "general"])
+        self.assertEqual(json.loads(r.stdout), ["general", "company-text", "general"])
 
     def test_count_general_counts_but_never_quotes(self):
         for s in ("stats.py", "voice.py", "mine.py"):
@@ -551,7 +572,7 @@ def cursor_project(home, folder, sid, text, year=YEAR):
 
 
 class CursorFolders(Base):
-    """C2: a Cursor project for acme-labs is never read as acme; an ambiguous folder is never attributed."""
+    """A Cursor project for acme-labs is never read as acme; an ambiguous folder is never attributed."""
 
     def setUp(self):
         super().setUp()
@@ -633,8 +654,8 @@ class TeamCardScope(Base):
         card = json.loads(read(os.path.join(d, "team-card.json")))
         words = [w for w, _ in card["top_words"]]
         self.assertIn("rocketship", words)
-        for leak in ("zorblax", "landlord", "dispute", "quuxcorp"):
-            self.assertNotIn(leak, json.dumps(card))
+        for word in ("zorblax", "landlord", "dispute", "quuxcorp"):
+            self.assertNotIn(word, json.dumps(card))
         self.assertEqual(set(card["sources"]), {"company", "year", "sessions"})
         voice = read(os.path.join(d, "voice.json")) + read(os.path.join(d, "allwords.json"))
         self.assertNotIn("zorblax", voice)  # typos and openers too
@@ -660,7 +681,7 @@ class TeamCardScope(Base):
         self.assertFalse(os.path.exists(card))  # the earlier card is removed too
 
 
-# Shapes from the review that redaction and the scan used to miss. Built from pieces.
+# More shapes for redaction and the scan. Built from pieces.
 PW = j("Hunter2", "xyzzy")
 NEW_SHAPES = {
     "pg-password": j("PG", "PASS", "WORD=", PW, " psql -h db"),
@@ -725,8 +746,7 @@ class PlainWordCompanies(Base):
         r = self.scan("<p>make the acme button pop</p>")
         self.assertEqual(r.returncode, 0, r.stdout)
 
-    def test_the_deck_that_scanned_clean_now_fails(self):
-        # The reviewer's deck from 2026-12-06 that passed the old scan with exit 0.
+    def test_mixed_deck_fails_on_each_line(self):
         body = "\n".join([
             "<p>\"Voyage wants the renewal at a discount\"</p>",
             "<p>open " + j("/Us", "ers/jdoe/Documents/divorce.pdf") + "</p>",
@@ -752,6 +772,203 @@ class PlainWordCompanies(Base):
         quotes = read(os.path.join(d, "prompts.tsv")) + read(os.path.join(d, "spicy.json")) + read(os.path.join(d, "sample.txt"))
         self.assertIn("ship the acme page", quotes)
         self.assertNotIn("Voyage", quotes)
+
+
+# ----------------------------------------------------------------------------- name matching, scope, owner confirmation
+class PrefixCompanyWords(Base):
+    """Bound to acme, "Acme Labs" and "acme-labs" in plain text are another company everywhere."""
+
+    def setUp(self):
+        super().setUp()
+        set_manifest(self.root, [("acme", "Acme"), ("acme-labs", "Acme Labs")])
+
+    def test_word_checks(self):
+        texts = ["Acme Labs wants the pricing page redone", "acme-labs churn numbers", "acme launch day", "Acme shipped it"]
+        r = self.py("import json, sources\nprint(json.dumps([[sources.mentions_other_company(t), sources.mentions_other_company(t, strict=True), "
+                    "sources.clean(t)] for t in %r]))" % texts)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        self.assertEqual([g[:2] for g in got], [[True, True], [True, True], [False, False], [False, False]])
+        self.assertEqual([g[2] is None for g in got], [True, True, False, False])
+        # Bound to acme-labs: its own name is not another company, but plain "Acme" is.
+        r = self.py("import json, sources\nprint(json.dumps([sources.mentions_other_company(t, strict=True) for t in %r]))" % texts,
+                    WRAPPED_COMPANY="acme-labs")
+        self.assertEqual(json.loads(r.stdout), [False, False, True, True])
+
+    def test_quotes_and_scan(self):
+        P = os.path.join(self.home, ".claude", "projects")
+        write(os.path.join(P, "-acme", "a1.jsonl"), claude_session(self.root + "/companies/acme/projects/p", [
+            "Acme Labs wants the pricing page redone lol", "acme-labs churn numbers for the board lol", "ship the onboarding flow today lol"]))
+        for s in ("voice.py", "mine.py"):
+            r = self.run_script(s)
+            self.assertEqual(r.returncode, 0, f"{s}: {r.stderr[-2000:]}")
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        quotes = "".join(read(os.path.join(d, f)) for f in ("prompts.tsv", "sample.txt", "spicy.json", "voice.json", "allwords.json"))
+        self.assertIn("ship the onboarding flow", quotes)
+        self.assertNotIn("pricing page", quotes)
+        self.assertNotIn("churn", quotes)
+        deck = os.path.join(self.tmp, "deck")
+        write(os.path.join(deck, "index.html"), "<!doctype html>\n<html><body>\n<p>Acme Labs wants the pricing page redone</p>\n"
+                                                "<p>acme-labs churn numbers</p>\n<p>acme launch day</p>\n</body></html>\n")
+        r = self.run_script("scan_deck.py", deck)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("index.html:3: other-company", r.stdout)
+        self.assertIn("index.html:4: other-company", r.stdout)
+        self.assertNotIn("index.html:5:", r.stdout)
+
+
+class WorktreeAndTextScope(Base):
+    """Worktrees of a company repo are company work; HQ-root sessions that only name the company's folder count
+    but are never quoted."""
+
+    def test_worktree_quoted_and_root_text_counted(self):
+        P = os.path.join(self.home, ".claude", "projects")
+        write(os.path.join(P, "-wt", "w1.jsonl"), claude_session(self.root + "/workspace/worktrees/rocket-app/feat-x", ["add the pricing toggle"]))
+        write(os.path.join(P, "-root", "r1.jsonl"), claude_session(self.root, ["update companies/acme/knowledge/faq.md with zorblax pricing"]))
+        for s in ("stats.py", "voice.py", "mine.py"):
+            r = self.run_script(s)
+            self.assertEqual(r.returncode, 0, f"{s}: {r.stderr[-2000:]}")
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        self.assertEqual(json.loads(read(os.path.join(d, "stats.json")))["total"], 2)
+        quotes = "".join(read(os.path.join(d, f)) for f in ("prompts.tsv", "sample.txt", "spicy.json", "voice.json", "allwords.json"))
+        self.assertIn("add the pricing toggle", read(os.path.join(d, "prompts.tsv")))
+        self.assertNotIn("zorblax", quotes)
+        src = json.loads(read(os.path.join(d, "mine.json")))["sources"]
+        self.assertEqual(src.get("claude_company-text"), 1)
+
+    def test_general_count_is_reported(self):
+        P = os.path.join(self.home, ".claude", "projects")
+        write(os.path.join(P, "-side", "s1.jsonl"), claude_session(self.home + "/side", ["something personal"]))
+        r = self.run_script("stats.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 session(s) outside this company's folders", r.stderr)
+        self.assertIn("WRAPPED_COUNT_GENERAL=1", r.stderr)
+
+
+class OwnerConsent(DeployGate):
+    """Nothing is deployed, shared or sent without the owner's answer; old pages of the owner only."""
+
+    def test_no_answer_means_no_deploy(self):
+        self.answer = None
+        for extra in ((), ("--regate",)):
+            if extra:
+                self.set_state(apps=[dict(id="a", name="hq-wrapped-alex", ownerId="user-1", accessMode="public")])
+            r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme", *extra)
+            self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+            self.assertIn("owner did not confirm", r.stdout)
+            self.assertFalse(self.deployed())
+
+    def test_regate_is_named_in_the_question(self):
+        self.set_state(apps=[dict(id="a", name="hq-wrapped-alex", ownerId="user-1", accessMode="public")])
+        r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme", "--regate")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("puts the company gate back on", r.stdout)
+
+    def apps(self):
+        return [dict(id="1", name="hq-wrapped-alex", ownerId="user-1", accessMode="company"),
+                dict(id="2", name="hq-wrapped-sam", ownerId="user-2", accessMode="public"),
+                dict(id="3", name="hq-wrapped-acme", ownerId="user-1", accessMode="company")]
+
+    def test_old_pages_are_listed_and_only_own_taken_down(self):
+        self.set_state(apps=self.apps())
+        new = "hq-wrapped-alex-8542f3"
+        r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), new, "acme")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("still up: hq-wrapped-alex.", r.stdout)
+        self.assertIn("Deploy and take down old", r.stdout)
+        self.assertNotIn("hq-wrapped-sam", r.stdout)       # someone else's app is never offered
+        self.assertNotIn("hq-wrapped-acme", r.stdout)      # the team deck is not an old personal page
+        self.assertNotIn("takedown", read(self.hq_calls))
+        os.remove(self.hq_calls)
+        self.answer = "Deploy and take down old"
+        r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), new, "acme")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = read(self.hq_calls)
+        self.assertIn("deploy takedown hq-wrapped-alex --company acme", calls)
+        self.assertNotIn("hq-wrapped-sam", calls.replace("deploy list", ""))
+        self.assertEqual(calls.count("takedown"), 1)
+
+    def test_send_link_needs_the_owner(self):
+        to = j("sam", "@", "example", ".test")
+        self.answer = None
+        r = self.run_script("send_link.py", to, "My Wrapped: https://example.test")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(self.hq_calls) and "dm send" in read(self.hq_calls))
+        self.answer = "Send"
+        r = self.run_script("send_link.py", to, "My Wrapped: https://example.test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Send this message to " + to, r.stdout)
+        self.assertIn("dm send " + to, read(self.hq_calls))
+        for bad in (("a@x.test,b@x.test", "hi"), ("#general", "hi")):
+            self.assertEqual(self.run_script("send_link.py", *bad).returncode, 2)
+        r = self.run_script("send_link.py", to, "see " + j("/Us", "ers/jdoe/x"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_share_card_needs_the_owner(self):
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, ".hq-wrapped"), "a").close()
+        write(os.path.join(d, "team-card.json"), json.dumps(dict(company="acme", name="Alex", email=j("alex", "@", "example", ".org"),
+                                                                 sessions=3, top_words=[["rocketship", 2]])))
+        dst = os.path.join(self.root, "companies", "acme", "projects", "hq-wrapped", "team", "alex-example-org.json")
+        self.answer = None
+        r = self.run_script("share_card.py")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(dst))
+        self.answer = "Share"
+        r = self.run_script("share_card.py")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.exists(dst))
+        self.assertIn("sync push --company acme companies/acme/projects/hq-wrapped/team/alex-example-org.json", read(self.hq_calls))
+
+    def test_no_one_to_ask_is_no(self):
+        # No Mac dialog and no terminal (a new session has no controlling terminal): the answer is no.
+        r = subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, %r)\nimport consent\n"
+                            "consent._dialog = lambda *a: 'unavailable'\nprint(consent.ask('t', ['x'], ['Deploy']))" % SCRIPTS],
+                           env=self.env(), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, start_new_session=True)
+        self.assertEqual(r.stdout.strip(), "None", r.stderr)
+        self.assertIn("no one to ask", r.stderr)
+
+
+ROUND2 = {
+    "numeric-password": j("PG", "PASS", "WORD=", "482913"),
+    "db-pass": j("DB_PA", "SS=", PW),
+    "bare-pass": j("export PA", "SS=", PW),
+    "pw-is": j("the pw is ", PW),
+    "password-s": j("my pass", "word's ", PW),
+    "redis": j("redis-cli -h db -a ", PW),
+    "sshpass": j("sshpass -p ", PW, " ssh box"),
+    "curl-u": j("cu", "rl -", "u ad", "min", ":", PW, " https://x"),
+    "ssn-nodash": j("ssn 123", "45", "6789"),
+    "iban": j("GB82 WEST ", "1234 5698 ", "7654 32"),
+    "tilde": "open ~/Documents/divorce.pdf",
+    "file-url": j("file:///Us", "ers/jdoe/x.pdf"),
+    "json-escaped": j("\\/Us", "ers\\/jdoe\\/x"),
+}
+ROUND2_PART = {"numeric-password": "482913", "db-pass": PW, "bare-pass": PW, "pw-is": PW, "password-s": PW, "redis": PW,
+               "sshpass": PW, "curl-u": PW, "ssn-nodash": "6789", "iban": "5698", "tilde": "divorce", "file-url": "jdoe",
+               "json-escaped": "jdoe"}
+ROUND2_SAFE = ["bypass: true", "compass=north", "max_token: 5", "the pass rate is 90%", "passes: 12"]
+
+
+class RedactionRound2(Base):
+    def test_new_shapes(self):
+        r = self.py("import json, sources\nd = json.loads(%r)\n"
+                    "print(json.dumps({k: [sources.redact(v), sources.scan_text(v)] for k, v in d.items()}))" % json.dumps(ROUND2))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        for name, part in ROUND2_PART.items():
+            red, rules = got[name]
+            self.assertIn("[REDACTED]", red, name)
+            self.assertNotIn(part, red, name)
+            self.assertTrue(rules, f"{name} not flagged by scan_text")
+
+    def test_still_safe(self):
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % ROUND2_SAFE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), s in zip(json.loads(r.stdout), ROUND2_SAFE):
+            self.assertEqual(red, s)
+            self.assertEqual(rules, [], s)
 
 
 class OutputFolder(Base):

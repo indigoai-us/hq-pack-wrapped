@@ -14,21 +14,28 @@ which is unique per person (two people named Alex never share an app).
    deployed, and only the rule and line number are printed.
 4. Checks the app name in the company's deploy org. It refuses when an app with
    that name belongs to someone else, or when the owner's own app is public.
-   --regate (only after the owner said yes in this session) puts the company
-   gate back on the owner's own public app. It never makes or keeps an app public.
-5. Deploys the copy, company-gated, with the project-summary deploy script
+   --regate puts the company gate back on the owner's own public app; the owner
+   still confirms it in step 5. It never makes or keeps an app public.
+5. Asks the owner (consent.py: a Mac dialog, else a one-time code typed back in
+   the terminal; never a flag). The question names the app, the company, the
+   file count, any --regate, and the owner's older Wrapped pages that are still
+   up, with an option to take those down after the deploy. No yes, no deploy.
+6. Deploys the copy, company-gated, with the project-summary deploy script
    (HQ_DEPLOY_SUMMARY_REGATE=1, so a public app is never kept public).
-6. Reads the app's access mode back and fails unless it is "company". If it is
+7. Reads the app's access mode back and fails unless it is "company". If it is
    not, the app is taken down.
+8. Takes down the owner's older Wrapped pages if they chose that, else lists
+   them as still up. Apps owned by anyone else are never touched.
 
 Exits 0 when deployed, 1 when the scan found something (not deployed), 2 when
 the input is wrong or a step could not run, 3 when the app name is refused or
-the final access mode is not company, or the deploy script's own exit code
-when the deploy itself fails."""
+the final access mode is not company, 4 when the owner did not confirm, or the
+deploy script's own exit code when the deploy itself fails."""
 import hashlib, json, os, re, shutil, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True  # keep the installed pack free of __pycache__
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import consent  # noqa: E402
 import scan_deck  # noqa: E402
 import sources  # noqa: E402
 
@@ -113,6 +120,23 @@ def preflight(app, company, regate):
     return None
 
 
+def old_apps(app, company, me):
+    """The caller's own older personal Wrapped apps in this company (for example
+    hq-wrapped-<firstname>), never the team deck and never anyone else's."""
+    d = hq_json("deploy", "list", "hq-wrapped-", "--company", company, "--json")
+    if not isinstance(d, dict) or not isinstance(d.get("apps"), list):
+        return []
+    out = []
+    for a in d["apps"]:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "")
+        if (name.startswith("hq-wrapped-") and name != app and name != f"hq-wrapped-{company}"
+                and str(a.get("ownerId") or "") in me and a.get("status") not in ("inactive", "deleted")):
+            out.append(name)
+    return sorted(out)
+
+
 def final_mode(app, company):
     d = hq_json("deploy", "inspect", app, "--company", company, "--json")
     return d.get("accessMode") if isinstance(d, dict) else None
@@ -188,6 +212,21 @@ def main(argv):
             code, msg = refused
             print(f"deploy_deck: NOT DEPLOYED. {msg}")
             return code
+        team_deck = app == f"hq-wrapped-{company}"
+        older = [] if team_deck else old_apps(app, company, my_ids())
+        n_files = sum(len(f) for _, _, f in os.walk(copy))
+        lines = [f"Deploy the HQ Wrapped deck \"{app}\" to {company}?",
+                 f"{n_files} file(s), scanned clean. Every member of {company} can open it."]
+        if regate:
+            lines.append("Your app is public now; this puts the company gate back on.")
+        actions = ["Deploy"]
+        if older:
+            lines.append("Your older Wrapped page(s) still up: " + ", ".join(older) + ".")
+            actions.append("Deploy and take down old")
+        choice = consent.ask("HQ Wrapped: deploy", lines, actions)
+        if not choice:
+            print("deploy_deck: NOT DEPLOYED. The owner did not confirm.")
+            return 4
         env = dict(os.environ, HQ_DEPLOY_SUMMARY_REGATE="1")  # never keep an existing app public
         r = subprocess.run(["bash", script, copy, app, company], cwd=root, env=env, capture_output=True, text=True)
         sys.stdout.write(r.stdout)
@@ -203,6 +242,14 @@ def main(argv):
                   + ("The app was taken down." if taken else "TAKEDOWN FAILED: take it down in the HQ console now."))
             return 3
         print("deploy_deck: deployed company-only (access mode checked after the deploy)")
+        if older and choice == "Deploy and take down old":
+            for name in older:
+                ok = subprocess.run(["hq", "deploy", "takedown", name, "--company", company],
+                                    capture_output=True, text=True).returncode == 0
+                print(f"deploy_deck: older page {name} " + ("taken down" if ok else "could NOT be taken down; take it down in the HQ console"))
+        elif older:
+            print("deploy_deck: your older Wrapped page(s) are still up: " + ", ".join(older)
+                  + ". Run this again and choose 'Deploy and take down old', or take them down in the HQ console.")
         return 0
     finally:
         shutil.rmtree(stage, ignore_errors=True)
