@@ -108,21 +108,30 @@ generated sent shared done good bad used reused rejected accepted protected mask
 _TOKEN = re.compile(r"\S+")
 
 
-def _password_value(m):
-    """The text after a "password is" lead with the password token redacted, or None when the
-    words that follow only describe the password (or the line ends first)."""
+SPAN = object()  # replacement marker: the rule's check returns the (start, end) to redact
+_PUNCT = "\"'`.,;:!?()[]{}—–…"  # quotes, brackets, sentence marks, em/en dash, ellipsis
+
+
+def _password_span(m):
+    """(start, end) in the text of the password after a "password is" lead, or None when the words
+    that follow only describe the password (or the value is already redacted, or the text ends).
+    The rule's match is only the lead; the text after it (one line, or two when the lead ends its
+    line) is read through a lookahead, so a later "password is" on the same line is checked too."""
     rest = m.group(2)
+    lines = rest.split("\n")
+    rest = lines[0] if lines[0].strip() or len(lines) == 1 else lines[0] + "\n" + lines[1]
+    base = m.end(1)
     toks = list(_TOKEN.finditer(rest))
     skipped = 0
     for i, t in enumerate(toks):
-        core = t.group(0).strip("\"'`.,;:!?()[]{}")
+        core = t.group(0).strip(_PUNCT)
         low = core.lower()
         if t.group(0) == "[REDACTED]" or low == "redacted":
             return None  # already redacted
         if not core or low in PASSWORD_LEADS:
             skip = True
         elif low in PASSWORD_LEADS_BEFORE_TO:
-            nxt = toks[i + 1].group(0).strip("\"'`.,;:!?").lower() if i + 1 < len(toks) else ""
+            nxt = toks[i + 1].group(0).strip(_PUNCT).lower() if i + 1 < len(toks) else ""
             if nxt not in ("to", ":", "=", ""):
                 return None  # "password was reset yesterday"
             skip = bool(nxt)
@@ -131,8 +140,8 @@ def _password_value(m):
         elif low in PROSE_AFTER_PASSWORD:
             return None
         else:
-            start = t.start() + t.group(0).index(core)
-            return rest[:start] + "[REDACTED]" + rest[start + len(core):]
+            start = base + t.start() + t.group(0).index(core)
+            return start, start + len(core)
         skipped += 1
         if skipped > 4:
             return None
@@ -193,8 +202,8 @@ SECRET_RULES = [
         r"[\"']?([^\s\"',;<>]+)"), _assigned, r"\1[REDACTED]"),
     ("password-prose", re.compile(
         r"(?i)\b((?:password|passwd|passcode|passphrase|pwd|pw)(?:\s+for(?:\s+[\w'-]+){1,3}?)?"
-        r"(?:'s\b|\s+(?:is|was)\b|\s*[:=]))([^\n<>]*)"),
-     lambda m: _password_value(m) is not None, lambda m: m.group(1) + _password_value(m)),
+        r"(?:'s\b|\s+(?:is|was)\b|\s*[:=]))(?=([^<>]*))"),
+     _password_span, SPAN),
     ("mysql-password", re.compile(
         r"((?i:\b(?:mysql|mariadb|mysqldump|mysqladmin|mysqlsh)\b)[^\n|;&]*?\s-p)([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
     ("cli-password", re.compile(r"((?i:\bredis-cli\b)[^\n|;&]*?\s-a\s+)[\"']?([^\s\"'<>]+)"), None, r"\1[REDACTED]"),
@@ -230,10 +239,16 @@ def redact(text):
     if not isinstance(text, str) or not text:
         return text
     for _, rx, check, repl in SECRET_RULES:
-        if check is None:
+        if repl is SPAN:
+            # Every lead is checked (matching restarts right after each one); the spans are
+            # replaced from the end so earlier positions stay valid.
+            spans = sorted({sp for sp in (check(m) for m in rx.finditer(text)) if sp}, reverse=True)
+            for a, b in spans:
+                text = text[:a] + "[REDACTED]" + text[b:]
+        elif check is None:
             text = rx.sub(repl, text)
         else:
-            text = rx.sub(lambda m: ((repl(m) if callable(repl) else m.expand(repl)) if check(m) else m.group(0)), text)
+            text = rx.sub(lambda m: (m.expand(repl) if check(m) else m.group(0)), text)
     return text
 
 

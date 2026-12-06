@@ -1172,6 +1172,45 @@ class LeadInPasswords(Base):
             self.assertEqual(rules, [], s)
 
 
+PW_VALUE = j("Hunter", "2xyzzy")
+# (text, values that must not survive). A second mention on the same line is checked too.
+SAME_LINE_PASSWORDS = [
+    (f"{PW_WORD} is wrong, the wifi {PW_WORD} is bluebird", ["bluebird"]),
+    (f"my old {PW_WORD} was reset yesterday and the new {PW_WORD} is sunshine", ["sunshine"]),
+    (f"db {PW_WORD}: {PW_VALUE}, admin {PW_WORD} is sunshine", [PW_VALUE, "sunshine"]),
+    (f"{PW_WORD} for db is {PW_VALUE} and the admin {PW_WORD} is sunshine", [PW_VALUE, "sunshine"]),
+    (f"{PW_WORD} is: [REDACTED] and pw is summer", ["summer"]),
+    (f"{PW_WORD} is\nbluebird", ["bluebird"]),
+]
+
+
+class SameLinePasswords(Base):
+    """Every "password is" on a line is checked, and the value may sit on the next line."""
+
+    def test_every_mention_is_checked(self):
+        texts = [t for t, _ in SAME_LINE_PASSWORDS]
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % texts)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), (text, values) in zip(json.loads(r.stdout), SAME_LINE_PASSWORDS):
+            for v in values:
+                self.assertNotIn(v, red, text)
+            self.assertIn("[REDACTED]", red, text)
+            self.assertTrue(rules, text)
+
+    def test_redacted_line_scans_clean(self):
+        # After redaction nothing on the line is left for the scan to find.
+        texts = [t for t, _ in SAME_LINE_PASSWORDS]
+        r = self.py("import json, sources\nprint(json.dumps([sources.scan_text(sources.redact(s)) for s in %r]))" % texts)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for rules, text in zip(json.loads(r.stdout), texts):
+            self.assertEqual(rules, [], text)
+
+    def test_second_line_only_after_an_empty_lead(self):
+        for s in (f"{PW_WORD} is wrong\nbluebird is my cat", f"{PW_WORD} is set\nsee you tomorrow"):
+            r = self.py("import sources\nprint(repr(sources.redact(%r)))" % s)
+            self.assertEqual(r.stdout.strip(), repr(s))
+
+
 class OutputFolder(Base):
     def test_existing_foreign_folder_is_refused(self):
         foreign = os.path.join(self.tmp, "someone-elses")
