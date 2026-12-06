@@ -1,6 +1,10 @@
 """Scan a built Wrapped deck and deploy it only when the scan is clean.
 
-Usage: python3 -I deploy_deck.py <deck folder> <app name> <company>
+Usage: python3 -I deploy_deck.py <deck folder> <app name> <company> [--regate]
+       python3 -I deploy_deck.py --app-name <email>
+
+--app-name prints the person's own deploy name, hq-wrapped-<email name>-<6 hex>,
+which is unique per person (two people named Alex never share an app).
 
 1. Copies the deck folder to a private staging folder, so the files that are
    deployed are exactly the files that were scanned.
@@ -8,12 +12,20 @@ Usage: python3 -I deploy_deck.py <deck folder> <app name> <company>
    files, fonts and images).
 3. Runs the scan_deck.py checks on the copy. Any hit stops here: nothing is
    deployed, and only the rule and line number are printed.
-4. Deploys the copy, company-gated, with the project-summary deploy script.
+4. Checks the app name in the company's deploy org. It refuses when an app with
+   that name belongs to someone else, or when the owner's own app is public.
+   --regate (only after the owner said yes in this session) puts the company
+   gate back on the owner's own public app. It never makes or keeps an app public.
+5. Deploys the copy, company-gated, with the project-summary deploy script
+   (HQ_DEPLOY_SUMMARY_REGATE=1, so a public app is never kept public).
+6. Reads the app's access mode back and fails unless it is "company". If it is
+   not, the app is taken down.
 
 Exits 0 when deployed, 1 when the scan found something (not deployed), 2 when
-the input is wrong or a step could not run, or the deploy script's own exit
-code when the deploy itself fails."""
-import os, re, shutil, subprocess, sys, tempfile
+the input is wrong or a step could not run, 3 when the app name is refused or
+the final access mode is not company, or the deploy script's own exit code
+when the deploy itself fails."""
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True  # keep the installed pack free of __pycache__
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -44,6 +56,68 @@ def _binary_ok(path, ext):
     return any(head.startswith(sig) for sig in MAGIC[ext])
 
 
+def app_name_for(email):
+    """Deploy name unique to one person: hq-wrapped-<email name>-<first 6 hex of sha256(email)>."""
+    email = (email or "").strip().lower()
+    if "@" not in email:
+        raise ValueError("an email address is needed")
+    local = re.sub(r"[^a-z0-9]+", "-", email.split("@", 1)[0]).strip("-")[:30].strip("-") or "me"
+    return f"hq-wrapped-{local}-{hashlib.sha256(email.encode()).hexdigest()[:6]}"
+
+
+def hq_json(*args):
+    """Run an hq CLI command that prints JSON. Returns the parsed value or None."""
+    try:
+        r = subprocess.run(["hq", *args], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def my_ids():
+    who = hq_json("whoami", "--json")
+    if not isinstance(who, dict):
+        return set()
+    return {str(who[k]) for k in ("sub", "delegatedSub", "personUid") if who.get(k)}
+
+
+def existing_app(app, company):
+    """(ok, app record or None). ok is False when the lookup itself failed."""
+    d = hq_json("deploy", "list", app, "--company", company, "--json")
+    if not isinstance(d, dict) or not isinstance(d.get("apps"), list):
+        return False, None
+    return True, next((a for a in d["apps"] if isinstance(a, dict) and a.get("name") == app), None)
+
+
+def preflight(app, company, regate):
+    """None when the deploy may go ahead, else (exit code, message)."""
+    me = my_ids()
+    if not me:
+        return 2, "cannot confirm who you are (hq whoami --json failed); sign in with hq login and try again"
+    ok, rec = existing_app(app, company)
+    if not ok:
+        return 2, f"cannot list deploy apps in {company}; nothing deployed"
+    if rec is None:
+        return None  # a new app: created company-gated and owned by you
+    if str(rec.get("ownerId") or "") not in me:
+        return 3, (f"an app named {app} already exists in {company} and belongs to someone else. "
+                   "Nothing deployed. Use your own name: deploy_deck.py --app-name <your email>")
+    if rec.get("accessMode") == "public" and not regate:
+        return 3, (f"your app {app} is public. Nothing deployed. A Wrapped deck is company-only: ask the owner, and only "
+                   "after their yes in this session run again with --regate to put the company gate back on")
+    return None
+
+
+def final_mode(app, company):
+    d = hq_json("deploy", "inspect", app, "--company", company, "--json")
+    return d.get("accessMode") if isinstance(d, dict) else None
+
+
 def unscannable(folder):
     """Files the scan cannot check: hidden files, symlinks, unknown types, and
     binary files whose contents do not match their extension."""
@@ -62,8 +136,16 @@ def unscannable(folder):
 
 
 def main(argv):
+    if len(argv) == 3 and argv[1] == "--app-name":
+        try:
+            print(app_name_for(argv[2]))
+        except ValueError as e:
+            return fail(str(e))
+        return 0
+    regate = "--regate" in argv[1:]
+    argv = [a for a in argv if a != "--regate"]
     if len(argv) != 4:
-        return fail("usage: deploy_deck.py <deck folder> <app name> <company>")
+        return fail("usage: deploy_deck.py <deck folder> <app name> <company> [--regate]")
     deck, app, company = argv[1], argv[2], argv[3]
     if not os.path.isdir(deck) or not os.path.isfile(os.path.join(deck, "index.html")):
         return fail(f"{deck} is not a deck folder with an index.html")
@@ -101,8 +183,27 @@ def main(argv):
         if code != 0:
             print("deploy_deck: NOT DEPLOYED, the deck scan did not pass.")
             return 1 if code == 1 else 2
-        r = subprocess.run(["bash", script, copy, app, company], cwd=root)
-        return r.returncode
+        refused = preflight(app, company, regate)
+        if refused:
+            code, msg = refused
+            print(f"deploy_deck: NOT DEPLOYED. {msg}")
+            return code
+        env = dict(os.environ, HQ_DEPLOY_SUMMARY_REGATE="1")  # never keep an existing app public
+        r = subprocess.run(["bash", script, copy, app, company], cwd=root, env=env, capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        if r.returncode != 0:
+            return r.returncode
+        said = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l and l.split("=", 1)[0] in ("MODE", "LIVE"))
+        mode = final_mode(app, company)
+        if said.get("MODE") != "company" or mode != "company":
+            taken = subprocess.run(["hq", "deploy", "takedown", app, "--company", company], capture_output=True, text=True).returncode == 0
+            print(f"deploy_deck: FAILED, the access mode is not company (deploy script said {said.get('MODE') or 'nothing'}, "
+                  f"the app reads {mode or 'unknown'}). "
+                  + ("The app was taken down." if taken else "TAKEDOWN FAILED: take it down in the HQ console now."))
+            return 3
+        print("deploy_deck: deployed company-only (access mode checked after the deploy)")
+        return 0
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 

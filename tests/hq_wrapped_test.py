@@ -1,5 +1,8 @@
 """Behavior tests for skills/hq-wrapped/scripts: redaction, the deck scanner,
-company scoping, the Wrapped year, the private output folder and light history.
+company scoping, the Wrapped year, the private output folder and light history,
+plus the privacy fixes from the 2026-12-06 review (single-company scope, Cursor
+folders, Grok dates, team card scope and scan, deploy app ownership and access
+mode, new redaction shapes, plain-word company names).
 
 Run: python3 -I -B tests/hq_wrapped_test.py   (called by tests/run.sh)
 
@@ -285,7 +288,7 @@ class Pipeline(Base):
         self.assertNotIn(key, everything)
         self.assertNotIn(j("hunter2", "Zebra"), everything)
         self.assertIn("make the button pop [REDACTED]", tsv)
-        self.assertNotIn("lunch", tsv)                 # general session: counted, never quoted
+        self.assertNotIn("lunch", tsv)                 # general session: not counted by default, never quoted
         self.assertNotIn("lunch", out["spicy.json"] + out["sample.txt"])
         self.assertNotIn("other company work", everything)
         self.assertNotIn("last year", everything)
@@ -293,7 +296,7 @@ class Pipeline(Base):
         self.assertNotIn("codex from last year", everything)
         for line in tsv.splitlines():
             self.assertTrue(line.startswith(f"{YEAR}-"), line)
-        self.assertEqual(out["stats.json"]["total"], 3)   # acme + general Claude, one Codex
+        self.assertEqual(out["stats.json"]["total"], 2)   # acme Claude and one Codex; the general session is left out
         self.assertEqual(out["mine.json"]["codex_tokens"]["sessions"], 1)
         self.assertEqual(out["mine.json"]["sources"]["claude_other_company"], 1)
         self.assertEqual(out["mine.json"]["sources"]["claude_general"], 1)
@@ -318,9 +321,31 @@ class DeployGate(Base):
         super().setUp()
         self.calls = os.path.join(self.tmp, "deploy-calls.txt")
         stub = os.path.join(self.root, ".claude", "skills", "project-summary", "scripts", "deploy-summary.sh")
-        # Stub deploy script: records its arguments and the files it was handed.
-        write(stub, "#!/bin/bash\n{ echo \"ARGS $2 $3\"; ls \"$1\"; } >> %s\necho LIVE=https://example.test\n" % self.calls)
+        # Stub deploy script: records its arguments, the regate setting and the files it was handed.
+        write(stub, "#!/bin/bash\n{ echo \"ARGS $2 $3 REGATE=$HQ_DEPLOY_SUMMARY_REGATE\"; ls \"$1\"; } >> %s\n"
+                    "echo LIVE=https://example.test\necho MODE=${FAKE_MODE:-company}\n" % self.calls)
         os.chmod(stub, 0o755)
+        # Fake hq CLI: whoami, deploy list/inspect/takedown from a state file; records every call.
+        self.state = os.path.join(self.tmp, "hq-state.json")
+        self.hq_calls = os.path.join(self.tmp, "hq-calls.txt")
+        self.set_state(apps=[])
+        write(os.path.join(self.bin, "hq"), "#!%s -I\n" % sys.executable + "\n".join([
+            "import json, sys",
+            "a = sys.argv[1:]",
+            "open(%r, 'a').write(' '.join(a) + '\\n')" % self.hq_calls,
+            "st = json.load(open(%r))" % self.state,
+            "if a[:1] == ['whoami']: print(json.dumps({'sub': st['me']})); sys.exit(0)",
+            "if a[:2] == ['deploy', 'list']: print(json.dumps({'apps': st['apps']})); sys.exit(0)",
+            "if a[:2] == ['deploy', 'inspect']: print(json.dumps({'accessMode': st.get('final', 'company')})); sys.exit(0)",
+            "if a[:2] == ['deploy', 'takedown']: sys.exit(0)",
+            "sys.exit(1)",
+        ]) + "\n")
+        os.chmod(os.path.join(self.bin, "hq"), 0o755)
+
+    def set_state(self, **kw):
+        st = dict(me="user-1", apps=[], final="company")
+        st.update(kw)
+        write(self.state, json.dumps(st))
 
     def deck_dir(self, body, extra=None):
         d = os.path.join(self.tmp, "decks", "hq-wrapped-alex")
@@ -401,6 +426,59 @@ class DeployGate(Base):
         self.assertIn("bound company", r.stderr)
         self.assertFalse(self.deployed())
 
+    def app(self, owner="user-1", mode="company"):
+        return dict(id="app-1", name="hq-wrapped-alex", ownerId=owner, accessMode=mode)
+
+    def test_someone_elses_app_is_refused(self):
+        self.set_state(apps=[self.app(owner="user-2", mode="public")])
+        for extra in ((), ("--regate",)):
+            r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme", *extra)
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("belongs to someone else", r.stdout)
+            self.assertFalse(self.deployed())
+
+    def test_own_public_app_needs_regate(self):
+        self.set_state(apps=[self.app(mode="public")])
+        r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("is public", r.stdout)
+        self.assertFalse(self.deployed())
+        r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme", "--regate")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REGATE=1", read(self.calls))
+
+    def test_every_deploy_asks_for_the_gate_back(self):
+        r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ARGS hq-wrapped-alex acme REGATE=1", read(self.calls))
+        self.assertIn("deployed company-only", r.stdout)
+
+    def test_final_mode_must_be_company(self):
+        for mode_said, mode_read in (("public", "company"), ("company", "public")):
+            os.path.exists(self.calls) and os.remove(self.calls)
+            self.set_state(final=mode_read)
+            r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme", FAKE_MODE=mode_said)
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("not company", r.stdout)
+            self.assertIn("deploy takedown hq-wrapped-alex --company acme", read(self.hq_calls))
+
+    def test_cannot_check_owner_stops(self):
+        write(self.state, "not json")
+        r = self.run_script("deploy_deck.py", self.deck_dir("<div>fine</div>"), "hq-wrapped-alex", "acme")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertFalse(self.deployed())
+
+    def test_app_name_is_unique_per_person(self):
+        names = []
+        for email in (j("alex", "@", "acme", ".test"), j("alex", "@", "other", ".test"), j("Alex", "@", "acme", ".test")):
+            r = self.run_script("deploy_deck.py", "--app-name", email)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            names.append(r.stdout.strip())
+        self.assertRegex(names[0], r"^hq-wrapped-alex-[0-9a-f]{6}$")
+        self.assertNotEqual(names[0], names[1])   # same first name, different person
+        self.assertEqual(names[0], names[2])      # same person, any case
+        self.assertNotIn("acme", names[0])        # the email domain is not in the name
+
     def test_bad_inputs_stop_before_deploy(self):
         d = self.deck_dir("<div>fine</div>")
         for args in ((d, "hq-wrapped-alex", "not-a-company"), (d, "Bad App!", "acme"),
@@ -408,6 +486,272 @@ class DeployGate(Base):
             r = self.run_script("deploy_deck.py", *args)
             self.assertEqual(r.returncode, 2, f"{args}: {r.stdout}{r.stderr}")
         self.assertFalse(self.deployed())
+
+
+# ----------------------------------------------------------------------------- privacy fixes (review 2026-12-06)
+def set_manifest(root, companies):
+    """Rewrite the manifest with [(slug, name)] plus personal."""
+    lines = ["companies:"]
+    for slug, name in list(companies) + [("personal", "Personal")]:
+        lines += [f"  {slug}:", f"    name: {name}", f"    cloud_uid: cmp_{slug.replace('-', '_').upper()}"]
+    write(os.path.join(root, "companies", "manifest.yaml"), "\n".join(lines) + "\n")
+
+
+PERSONAL = "help me write a letter about my landlord dispute with Bob Jones"
+
+
+class SingleCompanyScope(Base):
+    """C1: with one company, a session outside HQ is not company work and is never quoted."""
+
+    def setUp(self):
+        super().setUp()
+        set_manifest(self.root, [("acme", "Acme")])
+        P = os.path.join(self.home, ".claude", "projects")
+        write(os.path.join(P, "-side", "p1.jsonl"), claude_session(self.home + "/sideproject", [PERSONAL, "landlord Bob Jones again"]))
+        write(os.path.join(P, "-acme", "a1.jsonl"), claude_session(self.root + "/companies/acme/projects/p", ["ship the onboarding flow today please"]))
+
+    def test_outside_hq_session_is_not_counted_or_quoted(self):
+        for s in ("stats.py", "voice.py", "mine.py"):
+            r = self.run_script(s)
+            self.assertEqual(r.returncode, 0, f"{s}: {r.stderr[-2000:]}")
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        everything = "".join(read(os.path.join(d, f)) for f in ("prompts.tsv", "sample.txt", "spicy.json", "voice.json", "allwords.json", "mine.json"))
+        self.assertNotIn("landlord", everything.lower())
+        self.assertNotIn("bob", everything.lower())
+        self.assertIn("ship the onboarding flow", read(os.path.join(d, "prompts.tsv")))
+        self.assertEqual(json.loads(read(os.path.join(d, "stats.json")))["total"], 1)
+        src = json.loads(read(os.path.join(d, "mine.json")))["sources"]
+        self.assertEqual(src.get("claude_general"), 1)
+        self.assertEqual(src.get("claude_company"), 1)
+
+    def test_text_rule_needs_a_folder_inside_hq(self):
+        r = self.py("import json, sources\nprint(json.dumps([sources.classify({%r}, 'see companies/acme/x'), "
+                    "sources.classify({%r}, 'see companies/acme/x'), sources.classify(set(), 'see companies/acme/x')]))"
+                    % (self.home + "/sideproject", self.root))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), ["general", "company", "general"])
+
+    def test_count_general_counts_but_never_quotes(self):
+        for s in ("stats.py", "voice.py", "mine.py"):
+            r = self.run_script(s, WRAPPED_COUNT_GENERAL="1")
+            self.assertEqual(r.returncode, 0, f"{s}: {r.stderr[-2000:]}")
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        self.assertEqual(json.loads(read(os.path.join(d, "stats.json")))["total"], 2)
+        quotes = "".join(read(os.path.join(d, f)) for f in ("prompts.tsv", "sample.txt", "spicy.json", "voice.json", "allwords.json"))
+        self.assertNotIn("landlord", quotes.lower())
+
+
+def cursor_project(home, folder, sid, text, year=YEAR):
+    """A Cursor agent transcript for a real folder, named the way Cursor names it."""
+    enc = folder.lstrip("/").replace("/", "-").replace(".", "-")
+    p = os.path.join(home, ".cursor", "projects", enc, "agent-transcripts", "t1", sid + ".jsonl")
+    write(p, json.dumps(dict(role="user", message=dict(content=[dict(type="text", text="<user_query>" + text + "</user_query>")]))) + "\n")
+    when = __import__("datetime").datetime(year, 3, 1, 12).timestamp()
+    os.utime(p, (when, when))
+
+
+class CursorFolders(Base):
+    """C2: a Cursor project for acme-labs is never read as acme; an ambiguous folder is never attributed."""
+
+    def setUp(self):
+        super().setUp()
+        set_manifest(self.root, [("acme", "Acme"), ("acme-labs", "Acme Labs")])
+        self.labs = os.path.join(self.root, "companies", "acme-labs", "projects", "site")
+        os.makedirs(self.labs)
+        cursor_project(self.home, self.labs, "lab001", "client hates the new pricing page, rewrite it")
+
+    def sessions(self, company):
+        r = self.py("import json, other_ais, sources\nss = other_ais.other_sessions()\n"
+                    "print(json.dumps([[s['sid'], s['cwd'], s['scope']] for s in ss] + [dict(sources.STATS)]))", WRAPPED_COMPANY=company)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        return out[:-1], out[-1]
+
+    def test_prefix_slug_is_another_company(self):
+        got, stats = self.sessions("acme")
+        self.assertEqual(got, [])
+        self.assertEqual(stats.get("cursor_other_company"), 1)
+        got, stats = self.sessions("acme-labs")
+        self.assertEqual([g[2] for g in got], ["company"])
+        self.assertEqual(os.path.realpath(got[0][1]), os.path.realpath(self.labs))
+        r = self.run_script("mine.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("pricing page", read(os.path.join(self.root, "workspace", "hq-wrapped", "acme", "prompts.tsv")))
+
+    def test_ambiguous_folder_is_never_attributed(self):
+        os.makedirs(os.path.join(self.root, "companies", "acme", "labs", "projects", "site"))
+        for co in ("acme", "acme-labs"):
+            got, stats = self.sessions(co)
+            self.assertEqual(got, [], co)
+            self.assertEqual(stats.get("cursor_ambiguous_folder"), 1, co)
+
+
+class GrokDates(Base):
+    """Grok timestamps in seconds (what Grok writes) and milliseconds both land in the right year."""
+
+    def grok(self, sid, ts):
+        d = os.path.join(self.home, ".grok", "sessions", "x", sid)
+        write(os.path.join(d, "chat_history.jsonl"), json.dumps(dict(type="user", prompt_index=0, content=[dict(type="text", text="grok prompt " + sid)])) + "\n")
+        write(os.path.join(d, "updates.jsonl"), json.dumps(dict(timestamp=ts, params=dict(update=dict(sessionUpdate="user_message_chunk", _meta=dict(promptIndex=0))))) + "\n")
+        write(os.path.join(d, "summary.json"), json.dumps(dict(info=dict(id=sid, cwd=self.root + "/companies/acme/projects/p"))))
+
+    def test_seconds_and_milliseconds_are_kept(self):
+        secs = int(__import__("datetime").datetime(YEAR, 3, 1, 12).timestamp())
+        self.grok("gsecs1", secs)
+        self.grok("gmils1", secs * 1000)
+        self.grok("gold01", secs - 400 * 86400)  # the year before: dropped
+        r = self.py("import json, other_ais, sources\nss = other_ais.other_sessions()\n"
+                    "print(json.dumps([[s['sid'], str(s['prompts'][0][0].date())] for s in ss] + [dict(sources.STATS)]))")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(sorted(out[:-1]), [["gkgmils1", f"{YEAR}-03-01"], ["gkgsecs1", f"{YEAR}-03-01"]])
+        self.assertEqual(out[-1].get("grok_company"), 2)
+        self.assertEqual(out[-1].get("grok_other_year"), 1)
+
+
+class TeamCardScope(Base):
+    """Team card: top words, typos and openers come only from company sessions; no other-company or
+    general counts; a card that fails the scan is not written."""
+
+    def setUp(self):
+        super().setUp()
+        P = os.path.join(self.home, ".claude", "projects")
+        write(os.path.join(P, "-acme", "a1.jsonl"), claude_session(self.root + "/companies/acme", ["rocketship launch checklist", "rocketship launch again"]))
+        write(os.path.join(P, "-root", "b1.jsonl"), claude_session(self.root, ["zorblax landlord dispute zorblax", "zorblax landlord dispute again"]))
+        write(os.path.join(P, "-glob", "c1.jsonl"), claude_session(self.root + "/companies/globex-industries", ["quuxcorp board deck numbers"]))
+
+    def card(self, *extra, **env):
+        for s in ("stats.py", "voice.py", "mine.py"):
+            r = self.run_script(s, **env)
+            self.assertEqual(r.returncode, 0, f"{s}: {r.stderr[-2000:]}")
+        return self.run_script("team_card.py", "--name", "Alex Doe", "--email", j("alex", "@", "example", ".org"), *extra, **env)
+
+    def test_words_and_counts_are_company_only(self):
+        r = self.card(WRAPPED_COUNT_GENERAL="1")  # general sessions counted, still never in words
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        card = json.loads(read(os.path.join(d, "team-card.json")))
+        words = [w for w, _ in card["top_words"]]
+        self.assertIn("rocketship", words)
+        for leak in ("zorblax", "landlord", "dispute", "quuxcorp"):
+            self.assertNotIn(leak, json.dumps(card))
+        self.assertEqual(set(card["sources"]), {"company", "year", "sessions"})
+        voice = read(os.path.join(d, "voice.json")) + read(os.path.join(d, "allwords.json"))
+        self.assertNotIn("zorblax", voice)  # typos and openers too
+        self.assertNotIn("landlord", voice)
+
+    def test_personal_number_in_card_text_is_redacted(self):
+        phone = j("(415) ", "555-", "0134")
+        r = self.card("--persona-line", "call me at " + phone)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        card = read(os.path.join(self.root, "workspace", "hq-wrapped", "acme", "team-card.json"))
+        self.assertNotIn("0134", card)
+        self.assertIn("call me at [REDACTED]", card)
+
+    def test_card_that_fails_the_scan_is_not_written(self):
+        card = os.path.join(self.root, "workspace", "hq-wrapped", "acme", "team-card.json")
+        self.assertEqual(self.card().returncode, 0)
+        self.assertTrue(os.path.exists(card))
+        r = self.card("--persona", "Globex Industries fan")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("NOT WRITTEN", r.stdout)
+        self.assertIn("card.persona: other-company", r.stdout)
+        self.assertNotIn("Globex", r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(card))  # the earlier card is removed too
+
+
+# Shapes from the review that redaction and the scan used to miss. Built from pieces.
+PW = j("Hunter2", "xyzzy")
+NEW_SHAPES = {
+    "pg-password": j("PG", "PASS", "WORD=", PW, " psql -h db"),
+    "service-secret": j("MY_SERVICE", "_SEC", "RET=", PW),
+    "mysql-p": j("mysql -uroot -", "p", PW, " prod"),
+    "prose-password": j("my pass", "word is ", PW),
+    "url-password": j("postgres://app:", PW, "@db.internal:5432/x"),
+    "ssn": j("ssn 123-", "45-", "6789"),
+    "card": j("card 4111 ", "1111 1111 ", "1111"),
+    "phone": j("call me at (415) ", "555-", "0134"),
+    "ipv4": j("ssh into 10.", "20.30.", "40"),
+    "home-path": j("open /Us", "ers/jdoe/Documents/divorce.pdf"),
+    "linux-home": j("cd /ho", "me/jdoe/notes"),
+    "gitlab": j("gl", "pat-", "abcdEFGH1234ijklMNOP"),
+    "huggingface": j("h", "f_", "abcdEFGHijklMNOPqrstUVWXyz012345"),
+}
+SECRET_PART = {"pg-password": PW, "service-secret": PW, "mysql-p": PW, "prose-password": PW, "url-password": PW,
+               "ssn": "6789", "card": "4111 1111", "phone": "0134", "ipv4": "30.40", "home-path": "jdoe",
+               "linux-home": "jdoe", "gitlab": "ijklMNOP", "huggingface": "qrstUVWX"}
+STILL_SAFE = ["total_tokens: 1234", "outputTokens: 99", "passwordProtected: false", "v1.2.3 shipped",
+              "call it on 2026-03-01 at 10:00", "1,234,567 tokens", "we are on /Users/Shared today"]
+
+
+class NewRedactionShapes(Base):
+    def test_each_new_shape_is_redacted_and_scanned(self):
+        r = self.py("import json, sources\nd = json.loads(%r)\n"
+                    "print(json.dumps({k: [sources.redact(v), sources.scan_text(v)] for k, v in d.items()}))" % json.dumps(NEW_SHAPES))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        for name, part in SECRET_PART.items():
+            red, rules = got[name]
+            self.assertIn("[REDACTED]", red, name)
+            self.assertNotIn(part, red, name)
+            self.assertTrue(rules, f"{name} not flagged by scan_text")
+
+    def test_numbers_and_flags_are_not_secrets(self):
+        r = self.py("import json, sources\nprint(json.dumps([[sources.redact(s), sources.scan_text(s)] for s in %r]))" % STILL_SAFE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for (red, rules), s in zip(json.loads(r.stdout), STILL_SAFE):
+            self.assertEqual(red, s)
+            self.assertEqual(rules, [], s)
+
+
+class PlainWordCompanies(Base):
+    """Other companies whose slug or name is an ordinary word are caught by the scan in plain text."""
+
+    def setUp(self):
+        super().setUp()
+        set_manifest(self.root, [("acme", "Acme"), ("voyage", "Voyage"), ("ridge", "Ridge Partners")])
+
+    def scan(self, body):
+        d = os.path.join(self.tmp, "deck")
+        shutil.rmtree(d, ignore_errors=True)
+        write(os.path.join(d, "index.html"), "<!doctype html>\n<html><body>\n" + body + "\n</body></html>\n")
+        return self.run_script("scan_deck.py", d)
+
+    def test_plain_word_names_fail_the_scan(self):
+        for line in ("Voyage wants the renewal at a discount", "the ridge team asked for a refund", "Ridge Partners called"):
+            r = self.scan("<p>" + line + "</p>")
+            self.assertEqual(r.returncode, 1, line + r.stdout)
+            self.assertIn("other-company", r.stdout)
+        r = self.scan("<p>make the acme button pop</p>")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_the_deck_that_scanned_clean_now_fails(self):
+        # The reviewer's deck from 2026-12-06 that passed the old scan with exit 0.
+        body = "\n".join([
+            "<p>\"Voyage wants the renewal at a discount\"</p>",
+            "<p>open " + j("/Us", "ers/jdoe/Documents/divorce.pdf") + "</p>",
+            "<p>call me at " + j("(415) ", "555-", "0134") + "</p>",
+            "<p>run with " + j("PG", "PASS", "WORD=", PW) + "</p>",
+        ])
+        r = self.scan(body)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        for rule in ("other-company", "home-path", "phone", "secret-assignment"):
+            self.assertIn(rule, r.stdout)
+        self.assertNotIn(PW, r.stdout + r.stderr)
+        self.assertNotIn("jdoe", r.stdout + r.stderr)
+
+    def test_quotes_drop_plain_word_names(self):
+        P = os.path.join(self.home, ".claude", "projects")
+        write(os.path.join(P, "-acme", "a1.jsonl"), claude_session(self.root + "/companies/acme", [
+            "Voyage wants the renewal at a discount lol", "ship the acme page lol amazing"]))
+        r = self.run_script("mine.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_script("voice.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = os.path.join(self.root, "workspace", "hq-wrapped", "acme")
+        quotes = read(os.path.join(d, "prompts.tsv")) + read(os.path.join(d, "spicy.json")) + read(os.path.join(d, "sample.txt"))
+        self.assertIn("ship the acme page", quotes)
+        self.assertNotIn("Voyage", quotes)
 
 
 class OutputFolder(Base):

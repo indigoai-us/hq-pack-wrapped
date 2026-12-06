@@ -236,7 +236,7 @@ for o in other_ais.other_sessions():
         models[o["model"]] += 1
     for t, tx in (o["prompts"] if o.get("scope") == "company" else []):
         dump.append((t, o["sid"], o["tool"].lower(), red(tx.replace("\n", " ⏎ "))[:600]))
-dump = [r for r in dump if not sources.mentions_other_company(r[3]) and not sources.mentions_other_company(r[2])]
+dump = [r for r in dump if not sources.mentions_other_company(r[3], strict=True) and not sources.mentions_other_company(r[2], strict=True)]
 dump.sort(key=lambda r: r[0])
 with open(OUTDIR + "/prompts.tsv", "w") as f:
     for t, sid, title, s in dump:
@@ -244,7 +244,7 @@ with open(OUTDIR + "/prompts.tsv", "w") as f:
 
 def dur(S):
     ts_ = sorted(S["times"]); return (ts_[-1] - ts_[0]).total_seconds() / 3600 if ts_ else 0
-quoted = [S for S in sessions if S["quote"] and not sources.mentions_other_company((S["title"] or "") + " " + S["prompts"][0][1][:120])]
+quoted = [S for S in sessions if S["quote"] and not sources.mentions_other_company((S["title"] or "") + " " + S["prompts"][0][1][:120], strict=True)]
 by_prompts = sorted(quoted, key=lambda S: -len(S["prompts"]))[:8]
 by_tools = sorted(quoted, key=lambda S: -sum(S["tools"].values()))[:5]
 med = lambda xs: statistics.median(xs) if xs else None
@@ -277,7 +277,7 @@ out = dict(
     top_by_tools=[(S["id"], red(S["title"]), sum(S["tools"].values()), str(S["prompts"][0][0].date()), red(S["prompts"][0][1][:120])) for S in by_tools],
     titled=sum(1 for S in sessions if S["title"]),
     titles=[(str(S["prompts"][0][0].date()), red(S["title"])) for S in sorted(quoted, key=lambda S: S["prompts"][0][0])
-            if S["title"] and not sources.mentions_other_company(S["title"])],
+            if S["title"] and not sources.mentions_other_company(S["title"], strict=True)],
     quoted_sessions=len(quoted),
     one_prompt_sessions=sum(1 for S in sessions if len(S["prompts"]) == 1),
 )

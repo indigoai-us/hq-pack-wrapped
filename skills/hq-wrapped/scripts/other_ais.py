@@ -3,7 +3,8 @@ ChatGPT desktop and Windsurf store chats encrypted on disk, so they are skipped.
 other_sessions() returns dicts: tool, sid, cwd, prompts [(datetime, text)], model, tokens, scope.
 Only prompts from the Wrapped year are kept, and only sessions that belong to the
 Wrapped company are returned (same rules as sources.py). scope is "company" when
-the session's prompts may be quoted, "general" when they only count toward totals."""
+the session's prompts may be quoted. "general" sessions (no known folder, outside HQ)
+are left out unless WRAPPED_COUNT_GENERAL=1, and are never quoted."""
 import datetime as dt, glob, json, os, re, sqlite3, sys
 from urllib.parse import unquote
 sys.dont_write_bytecode = True  # keep the installed pack free of __pycache__
@@ -27,10 +28,56 @@ def _clean(t):
     return "" if t.startswith(("[Image]", "<")) or sources.is_system_text(t) else t
 
 
+def cursor_cwd(proj, limit=5000):
+    """The real folder behind a Cursor project name, or None.
+
+    Cursor names a project folder by its path with "/" (and ".") turned into "-",
+    so "Users-jane-hq-companies-acme-labs-x" could be companies/acme-labs/x or
+    companies/acme/labs/x. Every hyphen is tried as "/", "-" and "." against the
+    folders that exist on disk. Exactly one existing folder is the answer; none
+    or more than one is ambiguous and returns None, so the session is never
+    attributed to a company by guesswork."""
+    parts = proj.split("-")
+    if not parts[0]:
+        return None
+    found, steps, listing = [], [0], {}
+
+    def names(base):
+        if base not in listing:
+            try:
+                listing[base] = os.listdir(base)
+            except OSError:
+                listing[base] = []
+        return listing[base]
+
+    def walk(i, base, seg):
+        steps[0] += 1
+        if len(found) > 1 or steps[0] > limit:
+            return
+        if not any(n.startswith(seg) for n in names(base)):
+            return  # no folder here starts with this name
+        if i == len(parts):
+            p = os.path.join(base, seg)
+            if os.path.isdir(p) and p not in found:
+                found.append(p)
+            return
+        nxt = parts[i]
+        if os.path.isdir(os.path.join(base, seg)):
+            walk(i + 1, os.path.join(base, seg), nxt)        # "-" was "/"
+        for joiner in ("-", "."):
+            walk(i + 1, base, seg + joiner + nxt)           # "-" was part of the name
+
+    walk(1, "/", parts[0])
+    if steps[0] > limit or len(found) != 1:
+        sources.STATS["cursor_ambiguous_folder"] += 1
+        return None
+    return found[0]
+
+
 def cursor():
     for f in glob.glob(f"{H}/.cursor/projects/*/agent-transcripts/*/*.jsonl"):
         proj = f.split("/")[-4]
-        cwd = "/" + proj.replace("-", "/") if proj.startswith("Users-") else None
+        cwd = cursor_cwd(proj)
         ts = dt.datetime.fromtimestamp(os.path.getmtime(f), tz)
         prompts = []
         for line in open(f, errors="ignore"):
@@ -40,6 +87,33 @@ def cursor():
                 t = _clean(_txt((o.get("message") or {}).get("content")))
                 if t: prompts.append((ts, t))
         yield dict(tool="Cursor", sid="cu" + os.path.basename(f)[:6], cwd=cwd, prompts=prompts, model=None, tokens=0)
+
+
+def epoch(v):
+    """A timestamp as a local datetime, or None. Grok writes 10-digit seconds;
+    13-digit milliseconds, microseconds and ISO strings are also read."""
+    if isinstance(v, str):
+        s = v.strip()
+        if re.fullmatch(r"\d+(\.\d+)?", s):
+            v = float(s)
+        else:
+            try:
+                d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+                return (d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).astimezone(tz)
+            except ValueError:
+                return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+        return None
+    if v >= 1e17:
+        v /= 1e9      # nanoseconds
+    elif v >= 1e14:
+        v /= 1e6      # microseconds
+    elif v >= 1e11:
+        v /= 1e3      # milliseconds
+    try:
+        return dt.datetime.fromtimestamp(v, tz)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def grok():
@@ -72,9 +146,9 @@ def grok():
             except ValueError: continue
             if o.get("type") == "user" and "prompt_index" in o and "synthetic_reason" not in o:
                 t = _clean(_txt(o.get("content")))
-                ms = when.get(o["prompt_index"])
-                if t and ms:
-                    prompts.append((dt.datetime.fromtimestamp(ms / 1000, tz), t))
+                at = epoch(when.get(o["prompt_index"]))
+                if t and at:
+                    prompts.append((at, t))
         yield dict(tool="Grok", sid="gk" + sid[-6:], cwd=cwd, prompts=prompts, model=model, tokens=tokens)
 
 

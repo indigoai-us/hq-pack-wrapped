@@ -34,7 +34,7 @@ for c in cards:
     c["persona"] = plain(c.get("persona"), 80)
     c["persona_line"] = plain(c.get("persona_line"), 200)
     c["top_words"] = [[plain(w, 40), k] for w, k in (c.get("top_words") or [])
-                      if isinstance(k, (int, float)) and not sources.mentions_other_company(str(w))]
+                      if isinstance(k, (int, float)) and not sources.mentions_other_company(str(w), strict=True)]
 
 def n(c, k):
     x = c.get(k); return x if isinstance(x, (int, float)) else 0
